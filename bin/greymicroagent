@@ -1,0 +1,329 @@
+#!/bin/bash
+# greymicroagent launcher.
+#
+# Boot order, one session slot at a time:
+#   1. mask: strip foreign harness environment variables before anything starts
+#   2. gate: verify_compiled.py checks the frozen tree before boot
+#   3. chain: slimtoken, then the model (own processes, only if down), with the
+#      RAG gate in front; a service that is down falls back to the next
+#   4. the model spawns asynchronously so the TUI renders first
+#   5. exit reaps only what this session spawned, never a pre-existing server
+#
+# Ports: this product owns the 7640-7647 block alone. Model homes live under
+# ~/.greymicroagent.
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+CLI="$ROOT/tui/packages/coding-agent/dist/cli.js"
+# Port allocation: each launch takes the next free triple from the 7640-7647
+# block. All three ports must be free; an occupied triple is skipped, never
+# fought over. The live listener probe is the allocation truth, so a dead
+# session frees its ports on its own.
+_ports_free() { ! ss -ltn 2>/dev/null | grep -qE ":$1 |:$2 |:$3 "; }
+_models=(7640 7643 7646)
+_lanes=(7641 7644 7647)
+_slims=(7642 7645)
+MODEL_PORT=""; LANE_PORT=""; SLIM_PORT=""
+for _k in "${!_models[@]}"; do
+  _mp="${_models[$_k]}"; _gp="${_lanes[$_k]}"; _sp="${_slims[$_k]:-}"
+  [ -z "$_sp" ] && continue
+  if _ports_free "$_mp" "$_gp" "$_sp"; then
+    MODEL_PORT="$_mp"; LANE_PORT="$_gp"; SLIM_PORT="$_sp"; break
+  fi
+done
+if [ -z "$MODEL_PORT" ]; then
+  echo "greymicroagent: all sessions in use (7640-7647 block) — close one before opening another" >&2
+  echo "greymicroagent: the spare pair 7646-7647 expands the block for a future third session" >&2
+  exit 1
+fi
+export GREYAGENT_MODEL_PORT="$MODEL_PORT"
+export GREYAGENT_LANE_PORT="$LANE_PORT"
+export RAG_GATE_PORT="$LANE_PORT"
+export GREYAGENT_SLIM_PORT="$SLIM_PORT"
+export GREYMICROAGENT_UPSTREAM="http://127.0.0.1:${SLIM_PORT}"
+export GREYMICROAGENT_DBS="commands,general"
+export GREYMICROAGENT_DBS_ROOT="$HOME/.greymicroagent/dbs"
+export GREYMICROAGENT_RAG_FLOOR="${GREYMICROAGENT_RAG_FLOOR:-7.5}"
+mkdir -p "$GREYMICROAGENT_DBS_ROOT"
+# Seed the starter knowledge bases on first run (shipped under package/seed-dbs).
+for _db in commands general; do
+  if [ -d "$ROOT/package/seed-dbs/$_db" ] && [ ! -f "$GREYMICROAGENT_DBS_ROOT/$_db/pack.jsonl" ]; then
+    mkdir -p "$GREYMICROAGENT_DBS_ROOT/$_db"
+    cp -a "$ROOT/package/seed-dbs/$_db/." "$GREYMICROAGENT_DBS_ROOT/$_db/"
+  fi
+done
+# the TUI's while-loading health poll must watch THIS session's model port
+export GREYAGENT_MODEL_HEALTH_URL="http://127.0.0.1:${MODEL_PORT}/health"
+cd "$ROOT"
+
+export GREYAGENT_HOME="$ROOT"
+# GM-07 (2026-11-03): settle-file single-source — models.ts tries
+# $GREYAGENT_ROOT/state/model-ctx-settled.txt FIRST for the fork-aware window;
+# without this export it could only reach the downstream fallback
+# paths and compaction aimed above the real window (GM-07's 81920-vs-65536).
+export GREYAGENT_ROOT="$ROOT"
+# A leaked GREYAGENT_* value would reconfigure this product through the
+# ${:-} keepers below. Reset the shared knobs here, before any keeper or boot
+# block reads them. Anything this launcher does not re-export falls back to
+# the product's baked values in server.py: context 65536, thinking off, and
+# automatic model offload.
+unset GREYAGENT_CTX GREYAGENT_NGL GREYAGENT_UBATCH GREYAGENT_CTYPE \
+      GREYAGENT_THINKING GREYAGENT_TEMP GREYAGENT_TOP_P \
+      GREYAGENT_LOCAL_BASE GREYAGENT_MEMORY_DIR GREYAGENT_FA \
+      GREYAGENT_PLATFORM 2>/dev/null || true
+export GREYAGENT_CODING_AGENT_DIR="${GREYAGENT_CODING_AGENT_DIR:-$HOME/.greymicroagent/agent}"
+# Sampling bounds: the RAG gate clamps every request into the 0.0-0.2 band.
+# Batch size is an explicit tunable; 4096 is the fast batch for this model.
+export GREYAGENT_UBATCH="${GREYAGENT_UBATCH:-4096}"
+export GREYAGENT_TEMP="${GREYAGENT_TEMP:-0.1}"
+export GREYAGENT_TOP_P="${GREYAGENT_TOP_P:-0.95}"
+# Thinking stays on. With it off the template pre-fills an empty think block
+# and the 2B degenerates, re-posting its own turn instead of continuing.
+# GREYAGENT_THINKING=on makes server.py skip the thinking-off flags.
+# LLAMA_ARG_REASONING and LLAMA_ARG_THINK forward the trace to the TUI.
+export GREYAGENT_THINKING=on
+export LLAMA_ARG_REASONING=on
+export LLAMA_ARG_THINK=deepseek
+mkdir -p "$GREYAGENT_CODING_AGENT_DIR/sessions" "$GREYAGENT_CODING_AGENT_DIR/extensions"
+mkdir -p "$ROOT/state/audit" "$ROOT/state/logs"
+mkdir -p "$HOME/.greymicroagent/memory/hot" "$HOME/.greymicroagent/state/scheduler" "$HOME/.greymicroagent/mcp-status"
+
+# --- MASK: foreign harness env never reaches this fork or its children -----
+unset CLAUDE_CONFIG_DIR CLAUDE_MODEL_NAME CLAUDE_CODE_SUBAGENT_MODEL \
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_AUTO_COMPACT_WINDOW \
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS CLAUDE_CODE_DISABLE_UPDATE \
+      CLAUDE_CODE_DISABLE_TERMINAL_TITLE CLAUDE_CODE_USE_BEDROCK \
+      CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_ENTRYPOINT CLAUDECODE 2>/dev/null || true
+unset ANTHROPIC_API_KEY ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_MODEL 2>/dev/null || true
+unset PI_API_KEY PI_BASE_URL PI_DEV_API_KEY 2>/dev/null || true
+unset CORTEXAGENT_CONFIG_DIR CORTEXAGENT_STATE_DIR CORTEXAGENT_MEMORY_DIR \
+      CORTEXAGENT_MEMORY_SOCKET CORTEXAGENT_MCP_CONFIG CORTEXAGENT_REPO \
+      CORTEXAGENT_PLATFORM CORTEXAGENT_CLOUD_LANE CORTEXAGENT_OLLAMA_DIRECT \
+      CORTEXAGENT_LOCAL_BASE CORTEXAGENT_MODEL CORTEXAGENT_MODEL_NAME \
+      CORTEXAGENT_MCP_SERVERS CORTEXAGENT_DISABLED_TOOLS CORTEXAGENT_SKILLS_DIR \
+      CORTEXAGENT_CONTROL_SOCK 2>/dev/null || true
+unset OLLAMA_HOST LLAMA_BASE_URL 2>/dev/null || true
+
+# --- FROZEN-TREE GATE: no boot on a desynced artifact set (fail loudly) ------
+if ! python3 "$ROOT/bin/verify_compiled.py"; then
+  echo "greymicroagent: frozen-tree check FAILED — TUI not started (see lines above)" >&2
+  exit 1
+fi
+
+# Reap leftover processes with no live launcher above them, silently, before
+# this boot builds anything.
+python3 "$ROOT/scripts/reap_orphans.py" --apply >> "$ROOT/state/logs/reaper.log" 2>&1
+# a healthy listener is kept, a launched one is kept, a hung one is closed.
+python3 "$ROOT/scripts/reap_hung_ports.py" --product --apply >> "$ROOT/state/logs/reaper.log" 2>&1
+
+export GREYAGENT_OFFLINE=1
+export GREYAGENT_SKIP_VERSION_CHECK=1
+export CORTEX_OFFLINE=1
+export CORTEX_SKIP_VERSION_CHECK=1
+# telemetry cannot arm here (settings hard-lock + env pin — both must win)
+export CORTEX_TELEMETRY=0
+# The TUI's compiled fallbacks point at another agent's home. These env values
+# win so memory, scheduler, and status state stay under ~/.greymicroagent.
+export CORTEXAGENT_MEMORY_DIR="$HOME/.greymicroagent/memory"
+export CORTEXAGENT_STATE_DIR="$HOME/.greymicroagent/state"
+export CORTEXAGENT_STATUS_DIR="$HOME/.greymicroagent/mcp-status"
+# Memory tools (internal, no servers) agree on the fork home through these
+# env names even if a module's baked default is ever bypassed.
+export GREYAGENT_PLATFORM="greymicroagent"
+export GREYAGENT_MEMORY_DIR="$HOME/.greymicroagent/memory"
+# The brain's base URL is set ONCE here (the GATE's /v1 when the chain came
+# up; fallbacks point it at slimtoken direct when the gate is down, at the
+# model direct when slimtoken is down). set -u: never reference it unset.
+export GREYAGENT_LOCAL_BASE="${GREYAGENT_LOCAL_BASE:-http://127.0.0.1:${LANE_PORT}/v1}"
+
+MODEL_PID=""
+SLIM_PID=""
+GATE_PID=""
+_up() { curl -s --max-time 2 "http://127.0.0.1:${MODEL_PORT}/health" 2>/dev/null | grep -q '"status":"ok"'; }
+
+# --- chain: slimtoken -> model behind, RAG gate in front (this session's ports) ---
+# Started as background processes OF THIS SESSION (no systemd footprint,
+# nothing stays always-on). Port conflict = plain refusal + direct fallback,
+# never a fight with another family's listener.
+_slim_up() { curl -s --max-time 2 "http://127.0.0.1:${SLIM_PORT}/metrics" >/dev/null 2>&1; }
+_gate_up() { curl -s --max-time 2 "http://127.0.0.1:${LANE_PORT}/health" 2>/dev/null | grep -q '"status":"ok"'; }
+_lane_env() {
+  export SLIMTOKEN_MODE="code"
+  export SLIMTOKEN_ARTIFACT_DIR="$ROOT/state/slimtoken-artifacts"
+  # Distill cap for tool results: a giant result, such as cat of a big file,
+  # is distilled before the model sees it. 24000 characters is about 6k
+  # tokens, generous for real messages and finite for junk, and about 9% of
+  # the 65536 window per result, so several in a row still fit.
+  export SLIMTOKEN_DISTILL_MAX_CHARS=24000
+  export SLIMTOKEN_MINIFY=1 SLIMTOKEN_MINIFY_MESSAGES=1
+  export SLIMTOKEN_MINIFY_DEDUP=1 SLIMTOKEN_MINIFY_DISTILL=1
+  # (tools) + system minify ON — pi-validated profile, zero tool breakage.
+  export SLIMTOKEN_MINIFY_TOOLS=1 SLIMTOKEN_MINIFY_SYSTEM=1
+  export SLIMTOKEN_KEEP_LAST=4 SLIMTOKEN_MINIFY_BUDGET=1000000
+  export SLIMTOKEN_STATS_FILE="$HOME/.local/state/slimtoken/stats-greymicroagent.json"
+  mkdir -p "$HOME/.local/state/slimtoken"
+}
+# gate down = slimtoken direct (grounding off); slimtoken down = model direct
+_gate_direct() { export GREYAGENT_LOCAL_BASE="http://127.0.0.1:${SLIM_PORT}/v1"; }
+_lane_direct() { export GREYAGENT_LOCAL_BASE="http://127.0.0.1:${MODEL_PORT}/v1"; }
+
+if ! _slim_up; then
+  if ss -ltn 2>/dev/null | grep -q ":${SLIM_PORT} "; then
+    echo "greymicroagent: :${SLIM_PORT} occupied by a foreign listener — slimtoken skipped, brain falls back to direct :${MODEL_PORT}" >&2
+    _lane_direct
+  else
+    _lane_env
+    python3 "$ROOT/services/child_wrap.py" "$HOME/.local/bin/slimtoken" serve --upstream "http://127.0.0.1:${MODEL_PORT}" --port "$SLIM_PORT" > "$ROOT/state/logs/lane.log" 2>&1 &  # slot-shared start log; runtime artifacts are env-isolated
+    SLIM_PID=$!
+    for _ in $(seq 1 10); do _slim_up && break; sleep 1; done
+    if _slim_up; then
+      echo "greymicroagent: slimtoken :${SLIM_PORT} up (-> model :${MODEL_PORT})"
+    elif [ -n "$(kill -0 "${SLIM_PID}" 2>/dev/null && echo yes)" ]; then
+      echo "greymicroagent: slimtoken did not come up on :${SLIM_PORT} — brain falls back to direct :${MODEL_PORT}" >&2
+      _lane_direct
+    else
+      echo "greymicroagent: slimtoken failed to start — brain falls back to direct :${MODEL_PORT}" >&2
+      _lane_direct
+    fi
+  fi
+else
+  : # slimtoken already answering (left over or manually started) — use it
+fi
+
+# gate LAST: it forwards to the slimtoken above. A gate-only failure turns
+# grounding off and drops the brain to the slimtoken direct — the chain keeps
+# running (plain message, no fight).
+if _slim_up && ! _gate_up; then
+  if ss -ltn 2>/dev/null | grep -q ":${LANE_PORT} "; then
+    echo "greymicroagent: :${LANE_PORT} occupied by a foreign listener — gate skipped, brain on slimtoken :${SLIM_PORT} (grounding off)" >&2
+    _gate_direct
+  else
+    python3 "$ROOT/services/child_wrap.py" python3 "$ROOT/services/rag_gate.py" > "$ROOT/state/logs/gate-${RAG_GATE_PORT}.log" 2>&1 &
+    GATE_PID=$!
+    for _ in $(seq 1 10); do _gate_up && break; sleep 1; done
+    if _gate_up; then
+      echo "greymicroagent: gate :${LANE_PORT} up (RAG grounding -> slimtoken :${SLIM_PORT} -> model :${MODEL_PORT})"
+    elif [ -n "$(kill -0 "${GATE_PID}" 2>/dev/null && echo yes)" ]; then
+      echo "greymicroagent: gate did not come up on :${LANE_PORT} — brain on slimtoken :${SLIM_PORT}, grounding off" >&2
+      _gate_direct
+    else
+      echo "greymicroagent: gate failed to start — brain on slimtoken :${SLIM_PORT}, grounding off" >&2
+      _gate_direct
+    fi
+  fi
+fi
+export GREYAGENT_LOCAL_BASE="${GREYAGENT_LOCAL_BASE:-http://127.0.0.1:${MODEL_PORT}/v1}"
+
+cleanup() {
+  trap '' INT TERM
+  [ -n "$(jobs -p)" ] && jobs -p | xargs -r kill 2>/dev/null
+  # Reap the model THIS session spawned (VRAM returns on exit). A pre-existing
+  # server (no spawn this session) is left alone. MODEL_PID here is the
+  # background loader; the actual server pid lives in the pid file.
+  if [ -n "${MODEL_PID:-}" ] || [ -n "${SLIM_PID:-}" ] || [ -n "${GATE_PID:-}" ]; then
+    SV_PID="$(cat "$ROOT/state/model-server-${MODEL_PORT}.pid" 2>/dev/null || true)"
+    if [ -n "$SV_PID" ] && kill -0 "$SV_PID" 2>/dev/null; then
+      kill "$SV_PID" 2>/dev/null
+      for _ in $(seq 1 15); do kill -0 "$SV_PID" 2>/dev/null || break; sleep 1; done
+      kill -9 "$SV_PID" 2>/dev/null || true
+    fi
+    [ -n "${SLIM_PID:-}" ] && kill "$SLIM_PID" 2>/dev/null
+    [ -n "${GATE_PID:-}" ] && kill "$GATE_PID" 2>/dev/null
+    rm -f "$ROOT/state/model-server-${MODEL_PORT}.pid"
+  fi
+  printf '\033[?25h'
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+
+# --- model: VRAM-gated, spawned async (TUI FIRST) ----------------------------
+GREY_MODEL_LINE="MODEL: qwen3.5-2b-abliterated - loading on :${MODEL_PORT}..."
+GREYAGENT_MODEL_UP=0
+if ! _up; then
+  # The server chooses the accelerator: a CUDA build with a device that
+  # has free memory offloads every layer, otherwise it uses the processor.
+  # GREYAGENT_NGL overrides the automatic choice.
+  python3 - "$ROOT" <<'PY' >> "$ROOT/state/logs/model-boot-${MODEL_PORT}.log" 2>&1 &
+import sys
+sys.path.insert(0, sys.argv[1] + "/build/src")
+import server
+d = server.start_model(timeout=600)
+pid = int(d.get("pid") or 0)
+print(str(pid or ""))
+if not d.get("ok"):
+    sys.stderr.write("model boot failed: %s\n" % d.get("error", "unknown"))
+    sys.exit(0)
+# Session-long watcher: the loader stays alive for the whole session so
+# PR_SET_PDEATHSIG keeps its meaning (the server dies if the loader dies),
+# instead of firing on the designed loader exit.
+import os, time
+while True:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        break  # server died on its own — exit quietly
+    time.sleep(5)
+PY
+    MODEL_PID=$!
+    echo "greymicroagent: model loading in background on :${MODEL_PORT}"
+fi
+if _up; then
+  GREY_MODEL_LINE="MODEL: qwen3.5-2b-abliterated  (up :${MODEL_PORT})"
+  GREYAGENT_MODEL_UP=1
+fi
+export GREYAGENT_MODEL_UP
+
+# --- splash: 8-bit greyscale (editable source build/src/splash.py wins) -----
+printf '\033]0;GreyMicroagent\007'
+python3 - "$ROOT" "$GREY_MODEL_LINE" <<'PY' 2>/dev/null || true
+import sys, time
+sys.path.insert(0, "%s/build/src" % sys.argv[1])
+import splash
+for ln in splash.splash_lines():
+    sys.stdout.write(ln + "\033[0m\033[K\n")
+sys.stdout.write("\033[38;5;240m" + sys.argv[2] + "\033[0m\033[K\n")
+sys.stdout.write("\033[?25l")
+sys.stdout.flush()
+time.sleep(0.4)
+sys.stdout.write("\033[?25h")
+PY
+
+# --- front end: forked Node TUI, sessions in ~/.greymicroagent/agent/sessions -----
+# GM-14 (2026-11-03): extensions are owned by the frozen tree. This machine's
+# ~/.greymicroagent/agent is itself a symlink into config/, so the two are the same
+# dir and the copy must be skipped (cp onto itself errors out every boot);
+# on a packaged install (GM-16 deb) the agent dir starts empty and the copy
+# populates it. The dead old block copied build/src/greysearch_core.ts — a
+# file that no longer exists — so its guard silently skipped forever and the
+# extension could vanish with zero error output.
+# T21 (2026-11-17): the tracked record in config-data/extensions is the
+# primary copy source; on this machine the dev boot therefore applies the
+# record over the runtime (a runtime edit must be copied back to config-data
+# before the next launch). The self-skip guard stays for the dev-symlink
+# fallback, used only when the record dir is absent.
+_ext_src="$HOME/.greymicroagent/agent/extensions"
+_ext_record="$ROOT/config-data/extensions"
+_ext_dev="$ROOT/config/extensions"
+if [ -d "$_ext_record" ] && [ "$(realpath "$_ext_src" 2>/dev/null)" != "$(realpath "$_ext_record")" ]; then
+  mkdir -p "$_ext_src"
+  cp -a "$_ext_record/." "$_ext_src/"
+elif [ -d "$_ext_dev" ] && [ "$(realpath "$_ext_src" 2>/dev/null)" != "$(realpath "$_ext_dev")" ]; then
+  mkdir -p "$_ext_src"
+  cp -a "$_ext_dev/." "$_ext_src/"
+elif [ ! -d "$_ext_src" ]; then
+  echo "greymicroagent: extension record missing - extensions will not load" >&2
+fi
+
+
+# System prompt: the product card only. The harness built-in coding prompt
+# used to ride along on every turn and cost about 4.5k of the 6.4k prompt
+# tokens, so the card replaces it. Tools load lazily through tool_search.
+# --no-builtin-tools (2026-11-19): the built-in read/write/edit/bash family
+# duplicated the lazy catalog and still rode in every request. The five hot
+# tools (rag_search, rag_status, terminal, powershell, tool_search) are the
+# whole standing surface; everything else loads on demand.
+node "$CLI" --no-skills --no-builtin-tools --system-prompt "$(cat "$ROOT/model/greymicroagent.md")" "$@"
+printf '%s\n' "greymicroagent session ended"
