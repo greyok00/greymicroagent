@@ -1,0 +1,4 @@
+{"done": 0, "pct": 0, "stage": "s1/2 starting", "total": 2, "ts": 1797197573.341, "url": ""}
+{"done": 1, "pct": 50, "stage": "s1/2 failed", "total": 2, "ts": 1797197573.342, "url": ""}
+{"done": 1, "pct": 50, "stage": "s2/2 starting", "total": 2, "ts": 1797197573.342, "url": ""}
+{"done": 2, "pct": 100, "stage": "s2/2 failed", "total": 2, "ts": 1797197574.443, "url": ""}

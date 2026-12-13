@@ -1,0 +1,7 @@
+{"done": 0, "pct": 0, "stage": "s1/3 starting", "total": 3, "ts": 1797197572.213, "url": ""}
+{"done": 0, "pct": 10, "stage": "s1/3 search_done", "total": 2, "ts": 1797198072.213, "url": ""}
+{"done": 2, "pct": 90, "stage": "s1/3 scraped", "total": 2, "ts": 1797198072.213, "url": "https://ok.test/rust"}
+{"done": 2, "pct": 90, "stage": "s1/3 judged", "total": 2, "ts": 1797198072.213, "url": ""}
+{"done": 1, "pct": 33, "stage": "s1/3 ok", "total": 3, "ts": 1797198072.213, "url": ""}
+{"done": 2, "pct": 66, "stage": "s2/3 not_reached", "total": 3, "ts": 1797198072.214, "url": ""}
+{"done": 3, "pct": 100, "stage": "s3/3 not_reached", "total": 3, "ts": 1797198072.214, "url": ""}

@@ -31,6 +31,8 @@ MCP name: greysearch
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -97,6 +99,29 @@ _TIER_CAPS = {"brief": (5, 300.0), "standard": (6, 420.0),
 _LINKS_PER_PAGE_IN_RESPONSE = 150
 _THIN_FILL_LIMIT = 5
 _THIN_FILL_BUDGET_S = 90.0
+# spec §Orchestrator (2026-12-12): the per-section watchdog window is the
+# section's budget + this grace, the same posture as _deep_worker's
+# budget+240s. A module constant on purpose — only tests and the operator
+# ever move it (bad env falls back to the default at import).
+try:
+    _SECTION_WATCHDOG_GRACE_S = max(0.1, float(os.environ.get(
+        "GREYSEARCH_SECTION_WATCHDOG_GRACE_S", "") or 240.0))
+except (TypeError, ValueError):
+    _SECTION_WATCHDOG_GRACE_S = 240.0
+# wall-aware section budgets (owner order 2026-12-13, after the live
+# sections verification run-20261213-024416 spent the 3600s cap on 7 of 10
+# deep sections and recorded the rest not_reached — a run that knows both
+# its remaining wall and its pending section count can always shrink
+# instead). When the remaining wall time cannot cover every pending
+# section at the caller's full budget, each section runs on
+# (remaining - 30s grace) / pending, never below this floor and never
+# above the caller budget. Same posture as _SECTION_WATCHDOG_GRACE_S: a
+# module constant on purpose, bad env falls back to the default at import.
+try:
+    _SECTION_WALL_FLOOR_BUDGET_S = max(1.0, float(os.environ.get(
+        "GREYSEARCH_WALL_MIN_SECTION_BUDGET_S", "") or 60.0))
+except (TypeError, ValueError):
+    _SECTION_WALL_FLOOR_BUDGET_S = 60.0
 _RUNS_KEEP = 25
 _RUNS_DIR = Path(__file__).resolve().parent / "runs"
 
@@ -180,10 +205,9 @@ def _trim_runs_for_digest() -> List[dict]:
     guide preview (clipped), and the persisted search_ladder list swapped
     for one short per-lane state line, so the response stays sane."""
     with _RUN_GUARD:
-        runs = [dict(r) for r in sorted(_RUNS.values(),
-                                        key=lambda d: d.get("started_ts", 0))]
+        keyed = sorted(_RUNS.items(), key=lambda kv: kv[1].get("started_ts", 0))
     trimmed = []
-    for r in runs[-_RUNS_KEEP:]:
+    for rid, r in keyed[-_RUNS_KEEP:]:
         rr = {k: v for k, v in r.items() if k != "preview"}
         lad = rr.pop("search_ladder", None)
         states = _lane_states(lad if isinstance(lad, list) else [])
@@ -191,6 +215,10 @@ def _trim_runs_for_digest() -> List[dict]:
             rr["ladder"] = _clip_400("; ".join(str(s)[:120] for s in states))
         if r.get("preview"):
             rr["preview"] = _clip_400(r["preview"])
+        tail = _run_events_tail(str(rid))
+        if tail:
+            rr["events_tail"] = tail
+            rr["events_path"] = str(_RUNS_DIR / f"{rid}.events.jsonl")
         trimmed.append(rr)
     return trimmed
 
@@ -294,7 +322,10 @@ TOOLS = [
             "searx.space public instances, then direct keyless lanes. Long "
             "questions are decomposed into separate short keyword searches "
             "(one per entity; connective words stripped); never long-tail "
-            "queries. Full pages are scraped headless through patchright on "
+            "queries. sections= (array of short questions, max 12; the "
+            "caller does the semantic split) runs each topic with its own "
+            "ladder inside one background run; health reports per-section "
+            "coverage. Full pages are scraped headless through patchright on "
             "the server's own browser slot (tables/headings/links/images/"
             "videos/code all captured, paragraph structure preserved). Thin "
             "runs auto-fill from public instances and report exactly what "
@@ -336,6 +367,10 @@ TOOLS = [
                             "description": "Optional 'task-N' (any number) or bare 'N': pin a browser lane; a number not in the map creates a new lane with its own port and profile. Omitted = AUTO-ASSIGN a conflict-free lane (a brand-new lane is spawned when all lanes are busy): slots owned by another live client are never taken."},
                 "pinned_sources": {"type": "array", "items": {"type": "string"},
                                    "description": "Exact primary-domain URLs fetched FIRST (ranked ahead of search); each contributes its top same-site topical links to the pool. Use when general search drifts off-topic."},
+                "sections": {"type": "array", "items": {"type": "string"},
+                             "description": "Multi-topic prompts: SPLIT THEM YOURSELF here — one short question per section (max 12); each section gets its OWN search ladder, page budget, and watchdog inside ONE run, and health reports per-section coverage. Omit for single-topic runs."},
+                "thread": {"type": "string",
+                           "description": "pass thread=<id> to ACCUMULATE an iterative brief across many focused calls — evidence appends, deduped across calls; every shape appends just what it produced (deep/sections accepted pages, the one-URL scraped page, search-only rows marked [snippet]) to THREAD-<id>-guide.md + -curation.json in the guides tree, deduped by url + content hash; the counts come back as thread_result {appended, deduped, rotated, guide_path} in the reply on the synchronous lanes (url=, scrape_all=false, background=false) and as the thread / thread_guide_path / thread_result fields of the greysearch_health run record when a background run completes; GREYSEARCH_THREAD_CAP_KB (512) rotates to -guide-2.md, never truncating; threads are date-scoped (guides/<UTC-date>/) — a thread crossing UTC midnight restarts in the next day's dir with no cross-day dedup"},
                 "focus": {"type": "string", "enum": ["info", "rag", "guide", "all"],
                           "description": "Run focus. ASK THE USER per run when they have not said one ('toggle all' = all). info (default) = deep scrape, evidence only: NO Master Guide, NO report site. rag = info + the accepted pages ingested into the configured knowledge store (env GREYSEARCH_RAG_STORE; skipped with a note when unset) so they stay searchable. guide = the full Master Guide + report site (legacy shape). all = rag + guide."},
             },
@@ -527,6 +562,10 @@ def _thin_fill(query: str, result: dict, search_proxy=None, slot: str = "") -> N
             _fill_wedge_wall = float(os.environ.get(
                 "GREYSEARCH_FILL_SCRAPE_WALL_S", "120"))
             _fill_wedges = 0
+            # lane-resilience self-heal (owner order 2026-12-12): the fill
+            # lane shares the wedge rung - at GREYSEARCH_RESTART_WEDGES the
+            # slot browser is restarted BEFORE the next fill scrape joins it
+            _fw_state = research_bridge.new_wedge_state()
             candidates: list = []
             for r in gated[:_THIN_FILL_LIMIT]:
                 if time.time() > deadline:
@@ -538,17 +577,31 @@ def _thin_fill(query: str, result: dict, search_proxy=None, slot: str = "") -> N
                     break
                 _fw = __import__("concurrent.futures", fromlist=["x"])
                 _fpool = _fw.ThreadPoolExecutor(max_workers=1)
+                _fill_ident: List[int] = []
+
+                def _fill_job(_u: str = r["url"]) -> Dict[str, Any]:
+                    # the one-shot worker owns the CDP client browser_session
+                    # caches under ITS ident (the same shape the deep loop's
+                    # _scrape_job records); a wedged call then drops that
+                    # worker's client by ident, not the caller's
+                    _fill_ident.append(threading.get_ident())
+                    return bridge.research_scrape(_u, slot=slot)
                 try:
-                    _ff = _fpool.submit(bridge.research_scrape, r["url"],
-                                        slot=slot)
+                    _ff = _fpool.submit(_fill_job)
                     sr = _ff.result(timeout=_fill_wedge_wall)
                 except Exception as _fe:
                     if "timed out" in str(_fe) or \
                             "TimeoutError" in type(_fe).__name__:
                         _fill_wedges += 1
                         try:
-                            import browser_session as _bs_d2
-                            _bs_d2.drop_connection()
+                            research_bridge.drop_by_worker_ident(_fill_ident)
+                        except Exception:
+                            pass
+                        try:
+                            _fw_state = research_bridge.note_wedge(
+                                _fw_state, slot,
+                                f"fill scrape wall ({_fill_wedge_wall}s) "
+                                "timed out")
                         except Exception:
                             pass
                     sr = {"ok": False, "url": r["url"],
@@ -565,6 +618,13 @@ def _thin_fill(query: str, result: dict, search_proxy=None, slot: str = "") -> N
                     fill["rejected_detail"].append(
                         {"url": r["url"], "reason": "scrape failed"})
                     continue
+                # lane-resilience self-heal (owner order 2026-12-12): a
+                # healthy fill scrape clears the slot's wedge debt, so the
+                # restart rung never fires from stale fill wedges
+                try:
+                    _fw_state = research_bridge.note_health(_fw_state, slot)
+                except Exception:
+                    pass
                 sr = dict(sr)
                 sr["title"] = r.get("title") or sr.get("title", "")
                 sr["tier"] = r.get("tier") or sr.get("tier", "unlisted")
@@ -673,6 +733,98 @@ def _shape_response(result: dict, keep_raw: bool) -> dict:
         shaped["quarantined_pages"] = qp[:50]
     return shaped
 
+def _progress_snapshot(stage: Any, data: Any, prev: Any = None) -> dict:
+    """Per-run progress view of one engine stage event (owner order
+    2026-12-12: an in-session bar that updates; no portal/UI/service).
+
+    research_deep's _emit hands this stage-data dict to _progress_write
+    (owner conky order 2026-12-07, the file stays the single writer) and
+    then to its progress_cb with the exact same raw fields (pool/n,
+    judged_so_far/of, url). The rules below re-derive that same math
+    per-run — prev is the caller's last snapshot, so the numbers only ever
+    move forward inside one run even while parallel lanes cross-write the
+    shared conky file. Pure, never raises: the record/bar is view-only."""
+    try:
+        d = data if isinstance(data, dict) else {}
+        p = prev if isinstance(prev, dict) else {}
+        total = int(d.get("pool") or d.get("of") or p.get("total") or 0)
+        done = int(p.get("done") or 0)
+        if stage == "scraped" and isinstance(d.get("n"), int) \
+                and done < d["n"]:
+            done = int(d["n"])
+        if stage == "judged" and isinstance(d.get("judged_so_far"), int):
+            done = max(done, int(d["judged_so_far"]))
+        if stage == "done":
+            done = max(done, total)
+        total = max(total, int(p.get("total") or 0), done)
+        if stage == "searching":
+            pct = 3
+        elif stage == "search_done":
+            pct = 10
+        elif stage == "done":
+            pct = 100
+        elif total:
+            pct = min(97, round(10 + 80.0 * done / float(total)))
+        else:
+            pct = max(int(p.get("pct") or 0), 12)
+        snap = {"stage": str(stage), "pct": int(pct), "done": int(done),
+                "total": int(total),
+                "url": str(d.get("url") or "")[-90:]}
+        q = str(d.get("question") or "").strip()
+        if q:
+            snap["question"] = q[:120]
+        if isinstance(d.get("accepted"), int):
+            snap["accepted"] = d["accepted"]
+        return snap
+    except Exception:
+        _p = prev if isinstance(prev, dict) else {}
+        return {"stage": str(stage or ""), "pct": int(_p.get("pct") or 0),
+                "done": int(_p.get("done") or 0),
+                "total": int(_p.get("total") or 0), "url": ""}
+
+_EVENTS_MAX_LINES = 2000
+
+
+def _append_run_event(run_id: str, ev: dict) -> None:
+    """Append one progress event to runs/<run_id>.events.jsonl: the
+    append-only trail greysearch_health serves as events_tail, so a
+    session can watch a run's stages live (the run record itself only
+    ever holds the last snapshot). Never raises, never load-bearing."""
+    try:
+        _RUNS_DIR.mkdir(exist_ok=True)
+        with open(_RUNS_DIR / f"{run_id}.events.jsonl", "a",
+                  encoding="utf-8") as f:
+            f.write(json.dumps(ev, sort_keys=True) + "\n")
+    except Exception:
+        pass
+
+
+def _run_events_tail(run_id: str, n: int = 8) -> List[str]:
+    """Last n events of a run's trail, compacted into viewer lines
+    (time stage pct done/total [question] [url]). Never raises."""
+    try:
+        p = _RUNS_DIR / f"{run_id}.events.jsonl"
+        lines = p.read_text(encoding="utf-8").splitlines()[-n:]
+    except Exception:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except Exception:
+            continue
+        tm = time.strftime("%H:%M:%S", time.localtime(e.get("ts") or 0))
+        line = (f"{tm} {e.get('stage', '')}"
+                f" {e.get('pct', '')}% {e.get('done', '')}"
+                f"/{e.get('total', '')}")
+        if e.get("question"):
+            line += f" [{str(e['question'])[:60]}]"
+        if e.get("url"):
+            line += f" {str(e['url'])[-60:]}"
+        out.append(line)
+    return out
+
+
 def _set_run(run_id: str, **fields) -> None:
     with _RUN_GUARD:
         d = _RUNS.setdefault(run_id, {})
@@ -681,6 +833,15 @@ def _set_run(run_id: str, **fields) -> None:
             fields["search_ladder"] = list(lad)[
                 -research_bridge.SEARCH_LADDER_MAX:]
         d.update(fields)
+        prog = fields.get("progress")
+        if isinstance(prog, dict):
+            n_ev = int(d.get("events_n") or 0)
+            if n_ev <= _EVENTS_MAX_LINES:
+                _append_run_event(run_id, {"ts": round(time.time(), 3), **{
+                    k: prog[k] for k in
+                    ("stage", "pct", "done", "total", "url", "question",
+                     "accepted") if k in prog}})
+                d["events_n"] = n_ev + 1
         if len(_RUNS) > _RUNS_KEEP:
             old = sorted(_RUNS, key=lambda k: _RUNS[k].get("started_ts", 0))[:-_RUNS_KEEP]
             for rid in old:
@@ -833,7 +994,7 @@ def _rag_ingest(query: str, result: dict) -> dict:
 
 def _post_run_passes(result: dict, query: str, write_path: Path,
                      tier: str = "", run_id: str = "",
-                     focus: str = "info") -> dict:
+                     focus: str = "info", thread_id: str = "") -> dict:
     """FOCUS pipeline (owner 2026-12-06). guide = the legacy Master Guide +
     report site. info/rag skip both (the owner does not need guides by
     default): evidence stays in the run record, the curation JSON and the
@@ -861,6 +1022,22 @@ def _post_run_passes(result: dict, query: str, write_path: Path,
             except Exception as rin:
                 result.setdefault("warnings", []).append(
                     f"rag ingest failed: {str(rin)[:200]}")
+    # ALWAYS-DIGEST (owner deep-researcher integration order 2026-12-13):
+    # every run shape leaves its digest file beside the evidence it
+    # produced, any focus. Sections runs skip (their SECTIONS-DIGEST is
+    # already written) and a failed write never fails the run.
+    try:
+        write_run_digest(result)
+    except Exception as de:
+        result.setdefault("warnings", []).append(
+            f"run digest failed: {str(de)[:140]}")
+    # THREAD CONTINUITY (owner deep-researcher integration order
+    # 2026-12-13): a run carrying thread=<id> appends the evidence it just
+    # produced (deep here, sections via the merged result this function
+    # already consumes) to the one evolving thread guide. One seam; a
+    # failed append warns and never fails the run.
+    if thread_id:
+        _apply_thread_append(result, thread_id, run_id=run_id)
     return result
 
 _CORPUS_GLOBS = (
@@ -1016,6 +1193,9 @@ def _curation_page(p, page_id: str) -> dict:
         "title": str(p.get("title") or clean.get("title") or "")[:200],
         "domain": str(p.get("domain") or "")[:120],
         "tier": str(p.get("tier") or "")[:40],
+        **({"section": int(p["section"]), "section_q": str(p["section_q"])[:200]}
+           if isinstance(p.get("section"), int) and isinstance(p.get("section_q"), str)
+           else {}),
         "decision": str(rel.get("decision") or p.get("decision") or "")[:20],
         "reason": str(rel.get("reason") or p.get("reason") or "")[:240],
         "relevance_score": rel.get("relevance_score"),
@@ -1115,6 +1295,9 @@ def _write_curation(result: dict, query: str, write_path: Path) -> Optional[Path
         "query": query,
         "query_keywords": q_kw,
         "counts": _curation_counts(records, unscraped),
+        **({"sections": result.get("sections")}
+           if result.get("mode") == "sections" and result.get("sections")
+           else {}),
         "pages": records,
         "unscraped_candidates": unscraped,
         "image_candidates": list(result.get("image_candidates") or []),
@@ -1138,6 +1321,662 @@ def _write_curation(result: dict, query: str, write_path: Path) -> Optional[Path
                                              payload["unscraped_candidates"])
     cpath.write_text(json.dumps(payload, indent=1, default=str), encoding="utf-8")
     return cpath
+
+# owner deep-researcher integration order 2026-12-13: every run shape leaves
+# guide-shaped evidence. The deep run's Master Guide + report site builder
+# (_attach_guide + report_build) is UNCHANGED; the two new builders below
+# cover the shapes it never reached (one-URL, search-only) and
+# write_run_digest makes the small digest file unconditional.
+_SOURCES_GUIDE_ROWS = 25
+# the verbatim banner (owner deep-researcher integration order 2026-12-13):
+# a sources guide claims scraped pages and it never has any to claim
+_SOURCES_BANNER = "SEARCH-ONLY EVIDENCE; PAGES NOT SCRAPED"
+
+def _digest_beside(base) -> Path:
+    """Digest destination beside an evidence file: DIGEST-<stem>.md, where
+    <stem> strips the whole suffix chain (the curation record is
+    MASTER-GUIDE-<slug>.md.curation.json and its digest is
+    DIGEST-MASTER-GUIDE-<slug>.md — the naming sections.py's
+    digest_path_for already uses for the SECTIONS digest)."""
+    b = Path(str(base))
+    stem = b.name
+    while Path(stem).suffix:
+        stem = str(Path(stem).with_suffix(""))
+    return b.parent / f"DIGEST-{stem}.md"
+
+def _page_slug(url: str) -> str:
+    """One-URL guide slug: hostname + last named path step, so the guide
+    name says WHICH page it holds instead of smearing the whole URL's
+    scheme and query strings into the filename."""
+    try:
+        import urllib.parse as _up
+        parts = _up.urlparse(str(url or ""))
+        host = (parts.netloc or "").split(":")[0]
+        segs = [s for s in (parts.path or "").split("/") if s]
+        raw = "-".join([host or "page", segs[-1] if segs else ""])
+        slug = re.sub(r"-{2,}", "-", re.sub(
+            r"[^a-z0-9]+", "-", raw.lower())).strip("-")[:48].strip("-")
+        return slug or "page"
+    except Exception:
+        return "page"
+
+def write_single_source_guide(page: dict, query: str, write_path) -> Path:
+    """The single-source Master Guide (owner deep-researcher integration
+    order 2026-12-13): focus=guide on the one-URL lane writes the page the
+    run ACTUALLY fetched — title, url, final_url, the winning transport
+    lane with every lane tried, and the page's own paragraphs — under the
+    verbatim provenance pattern "single-page scrape, lane <transport>,
+    <ts>". A scrape that never produced text records exactly that (its
+    error, transport none) and carries NO paragraphs: this guide never
+    puts words on disk that the scrape did not return. Paragraphs are
+    UNCAPPED full capture with the honest truncated flag, exactly like the
+    deep run's curation extraction."""
+    page = page if isinstance(page, dict) else {}
+    wp = Path(str(write_path))
+    wp.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    title = str(page.get("title") or "").strip()
+    ok = bool(page.get("ok"))
+    text = str(page.get("text") or "")
+    lines = ["# Single-Source Master Guide: "
+             + (title or str(query or "").strip()
+                or str(page.get("url") or "page"))
+             + ("" if ok else " (no page text)"),
+             "",
+             f"single-page scrape, lane {page.get('transport') or 'none'}, "
+             f"{ts}",
+             ""]
+    if str(query or "").strip():
+        lines += [f"- query: {query}", ""]
+    lines.append(f"- url: {page.get('url') or ''}")
+    lines.append(f"- final_url: "
+                 f"{page.get('final_url') or page.get('url') or ''}")
+    lanes = [str(x) for x in (page.get("lanes_tried") or []) if str(x)]
+    if lanes:
+        lines.append("- lanes_tried: " + ", ".join(lanes))
+    if ok:
+        chars = page.get("chars")
+        lines.append(f"- chars: {chars if chars is not None else len(text)}"
+                     + (" (truncated)" if page.get("truncated") else ""))
+        if page.get("fetched"):
+            lines.append(f"- fetched: {page.get('fetched')}")
+        paras, truncated = _split_paragraphs(text, 0, 400000)
+        lines += ["", "## Page text", ""]
+        lines.extend(paras)
+        if truncated:
+            lines += ["", "(paragraph list truncated at the record cap)"]
+        if not paras:
+            lines += ["(no paragraph text in the scrape record)", ""]
+    else:
+        err = str(page.get("error") or "")
+        lines += ["- outcome: the scrape returned no page text"]
+        if err:
+            lines.append(f"- error: {err[:500]}")
+    wp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return wp
+
+def write_sources_guide(rows: List[dict], query: str, write_path) -> Path:
+    """The sources guide (owner deep-researcher integration order
+    2026-12-13): focus=guide on the scrape_all=false lane writes the ranked
+    search rows and NOTHING the lane did not return — each row is its
+    title, url and the search lane's own snippet (an absent snippet stays
+    absent, never invented), under the verbatim banner that names what this
+    evidence is. No page was fetched for these rows and no caption is
+    composed; the row cap says exactly how many ranked rows it hides."""
+    wp = Path(str(write_path))
+    wp.parent.mkdir(parents=True, exist_ok=True)
+    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    lines = [f"# Search Sources: {str(query or '(no query)')}",
+             "",
+             _SOURCES_BANNER,
+             "",
+             f"generated: {ts}",
+             "",
+             f"ranked search rows: {min(len(rows), _SOURCES_GUIDE_ROWS)} "
+             f"of {len(rows)}",
+             ""]
+    for i, r in enumerate(rows[:_SOURCES_GUIDE_ROWS], 1):
+        title = str(r.get("title") or "").strip()
+        url = str(r.get("url") or "")[:500]
+        snippet = str(r.get("snippet") or "").strip()
+        lines.append(f"{i}. {title or '(untitled in the search lane’s row)'}"
+                     f" — {url}")
+        if snippet:
+            lines.append(f"   {snippet}")
+        lines.append("")
+    if len(rows) > _SOURCES_GUIDE_ROWS:
+        lines += [f"... {len(rows) - _SOURCES_GUIDE_ROWS} more ranked rows "
+                  f"past the {_SOURCES_GUIDE_ROWS}-row cap", ""]
+    wp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return wp
+
+def write_run_digest(result: dict) -> Optional[Path]:
+    """EVERY run shape leaves its digest (owner deep-researcher integration
+    order 2026-12-13): a small DIGEST-*.md beside the evidence the run
+    produced (single-source guide, sources guide, curation record or run
+    report), any focus. Sections runs skip: their SECTIONS-DIGEST is
+    already the run's digest (a decision, not a failure — hence a quiet
+    None). One-URL shapes record url, the winning transport, every lane
+    tried and the char count; search-only shapes the query, the row count
+    and what the ladder said; deep runs a pages / lifted-lane summary.
+    fetch_proxy_note rides every digest that carries it (review Important
+    (a) 2026-12-13: the deep run computes it and the completion record now
+    keeps it — health shows it, the digest keeps it beside the run's
+    evidence). FIX ROUND 1 (review Important 1, 2026-12-13): a failed
+    derivation or write is recorded as the run's own "run digest failed"
+    warning (callers wrap this call too, so a raise still surfaces the same
+    line) — a real write failure can never sink back to silence with the
+    digest path withheld. The digest is evidence, not load-bearing: the
+    WARNING is the failure surface, never a dead run."""
+    if not isinstance(result, dict):
+        return None
+    if result.get("mode") == "sections":
+        return None
+    try:
+        ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        def _note_lines(acc: List[str]) -> None:
+            note = result.get("fetch_proxy_note")
+            if note:
+                acc.append(f"fetch_proxy_note: {note}")
+        if result.get("transport") is not None:
+            base = ""
+            for key in ("single_source_guide_path", "curation_path",
+                        "run_report_path"):
+                if result.get(key):
+                    base = str(result[key])
+                    break
+            if base:
+                dig = _digest_beside(base)
+            else:
+                out = _guide_output_path(
+                    _page_slug(str(result.get("url") or "")))
+                dig = _unique_derived_target(
+                    out.parent / f"DIGEST-{out.stem}.md")
+            lines = [f"# RUN DIGEST — one-URL scrape",
+                     "",
+                     f"generated: {ts}",
+                     "",
+                     f"- url: {result.get('url') or ''}",
+                     f"- transport: {result.get('transport') or 'none'}"]
+            lanes = [str(x) for x in (result.get("lanes_tried") or [])]
+            if lanes:
+                lines.append("- lanes_tried: " + ", ".join(lanes))
+            if result.get("ok"):
+                lines.append(f"- chars: {result.get('chars')}")
+                if result.get("title"):
+                    lines.append(f"- title: {str(result.get('title'))[:200]}")
+            if result.get("error"):
+                lines.append(f"- error: {str(result.get('error'))[:300]}")
+            _note_lines(lines)
+        elif (str(result.get("mode") or "").startswith("search-only")
+              or isinstance(result.get("results"), list)):
+            base = ""
+            for key in ("sources_guide_path", "curation_path"):
+                if result.get(key):
+                    base = str(result[key])
+                    break
+            if base:
+                dig = _digest_beside(base)
+            else:
+                out = _guide_output_path(str(result.get("query")
+                                             or "search"))
+                dig = _unique_derived_target(
+                    out.parent / f"DIGEST-{out.stem}.md")
+            rows = [r for r in (result.get("results") or [])
+                    if isinstance(r, dict)]
+            lines = [f"# RUN DIGEST — search-only",
+                     "",
+                     f"generated: {ts}",
+                     "",
+                     f"- query: {result.get('query') or ''}",
+                     f"- result rows: {len(rows)}",
+                     "- pages scraped: 0 (search-only lane; the rows are "
+                     "search evidence only, pages never fetched)"]
+            if result.get("error"):
+                lines.append(f"- error: {str(result.get('error'))[:300]}")
+            _note_lines(lines)
+        else:
+            base = ""
+            for key in ("curation_path", "run_report_path"):
+                if result.get(key):
+                    base = str(result[key])
+                    break
+            if base:
+                dig = _digest_beside(base)
+            else:
+                out = _guide_output_path(str(result.get("query")
+                                             or result.get("question")
+                                             or "run"))
+                dig = _unique_derived_target(
+                    out.parent / f"DIGEST-{out.stem}.md")
+            rr = (result.get("run_report")
+                  if isinstance(result.get("run_report"), dict) else {})
+            pages = [p for p in (result.get("pages_fetched") or [])
+                     if isinstance(p, dict)]
+            lines = [f"# RUN DIGEST — deep run",
+                     "",
+                     f"generated: {ts}",
+                     "",
+                     f"- query: {result.get('question') or result.get('query') or ''}",
+                     f"- pages accepted: {len(pages)}",
+                     "- pages skipped: "
+                     f"{len(result.get('skipped_pages') or [])}",
+                     f"- quarantined: {rr.get('quarantined_count', 0)}",
+                     f"- rejected: {rr.get('rejected_count', 0)}",
+                     f"- findings: {len(result.get('findings') or [])}",
+                     f"- sources: {len(result.get('sources') or [])}"]
+            lad = [str(x) for x in (result.get("search_ladder") or [])][-8:]
+            if lad:
+                lines += ["", "lifted lanes:"]
+                lines += [f"- {x[:160]}" for x in lad]
+            _note_lines(lines)
+        dig.parent.mkdir(parents=True, exist_ok=True)
+        dig.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        result["digest_path"] = str(dig)
+        return dig
+    except Exception as de:
+        # FIX ROUND 1 (review Important 1, 2026-12-13): silent failure is
+        # the one thing this seam must never do — the warning lands on the
+        # run itself, and the shape's digest path stays unset
+        result.setdefault("warnings", []).append(
+            f"run digest failed: {str(de)[:140]}")
+        return None
+
+# THREAD CONTINUITY (owner deep-researcher integration order 2026-12-13,
+# spec §4): the optional thread=<id> tool param turns a series of focused
+# micro-calls into ONE evolving brief. Every call appends just the evidence
+# ITS run produced (deep/sections accepted pages, the one-URL scraped page,
+# search-only ranked rows) to THREAD-<id>-guide.md beside a curation record
+# that accumulates everything, deduped by url + content hash of the entry
+# body, capped by GREYSEARCH_THREAD_CAP_KB (512 KB; rotation to -2.md,
+# never silent truncation). No server-side state: files under a sidecar
+# flock, so two concurrent thread calls cannot lose an append.
+_THREAD_BANNER = ("thread evidence may include search-only rows "
+                  "(snippets; pages not scraped)")
+_THREAD_ENTRY_KEYS = ("kind", "url", "title", "snippet", "body", "first",
+                      "decision", "chars", "transport", "lanes", "error")
+
+def _thread_base() -> Path:
+    """Threads live in the guides tree: GREYSEARCH_OUT_DIR (a directory, or
+    a .md file whose parent roots the tree) pins it exactly the way
+    _guide_output_path does for guides and digests; unpinned this is the
+    repo root, so thread files sit beside the live guides/<date> tree."""
+    out = os.environ.get("GREYSEARCH_OUT_DIR", "")
+    if out:
+        b = Path(out)
+        if b.suffix == ".md":
+            return b.parent
+        return b
+    return Path(__file__).resolve().parent
+
+def _thread_key(thread_id: str) -> str:
+    """A thread id NAMES FILES: anything outside [A-Za-z0-9_.-] folds to a
+    dash (a sanitized name, not an invented one — the raw id is kept on the
+    curation record), capped at 64 chars so a runaway id cannot smear a
+    path. Empty after the fold is refused one seam higher (ValueError)."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-",
+                  str(thread_id or "").strip())[:64].strip("-.") or ""
+
+def _thread_cap_kb() -> float:
+    """GREYSEARCH_THREAD_CAP_KB, read per call (tests shrink it; a bad env
+    value falls back to the 512 KB default)."""
+    env = (os.environ.get("GREYSEARCH_THREAD_CAP_KB", "") or "").strip()
+    try:
+        return max(0.1, float(env or 512.0))
+    except (TypeError, ValueError):
+        return 512.0
+
+def _thread_dir(base: Path) -> Path:
+    """The shared directory every file for one UTC day's threads lives in,
+    created on demand."""
+    d = Path(base) / "guides" / f"{datetime.now(timezone.utc):%Y-%m-%d}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+def _thread_guide_name(tid: str, index: int) -> str:
+    """Rotation naming: -guide.md for the first, -guide-N.md after."""
+    return (f"THREAD-{tid}-guide.md" if index <= 1
+            else f"THREAD-{tid}-guide-{index}.md")
+
+def _thread_evidence(result: dict):
+    """What ONE call produced, as thread entries (owner deep-researcher
+    integration order 2026-12-13, spec §4). The same shape discriminators
+    write_run_digest uses pick the lane — a one-URL record by its own
+    transport field, a search-only result by mode/results — so a run shape
+    can never be read as another. Deep and sections runs contribute their
+    ACCEPTED pages only (url, title, decision, first paragraph,
+    lanes_tried); quarantined and rejected candidates are the run's other
+    verdicts, never thread evidence. Every entry body is the run's own
+    text — quoted, never composed."""
+    result = result if isinstance(result, dict) else {}
+    if result.get("transport") is not None:
+        err = str(result.get("error") or "")
+        chars = (result.get("chars")
+                 if result.get("chars") is not None
+                 else len(str(result.get("text") or "")))
+        body = (str(result.get("title") or "").strip()
+                + "\n" + f"chars={chars} transport={result.get('transport') or 'none'}"
+                + (f"\n{err}" if err else ""))
+        return "one-URL", [{
+            "kind": "one-URL",
+            "url": str(result.get("url") or "")[:500],
+            "title": str(result.get("title") or "")[:200],
+            "chars": chars,
+            "transport": str(result.get("transport") or "none"),
+            "lanes": [str(x) for x in (result.get("lanes_tried") or [])][:12],
+            "error": err,
+            "body": body}]
+    _mode = str(result.get("mode") or "")
+    if _mode.startswith("search-only") or isinstance(result.get("results"),
+                                                     list):
+        rows = []
+        for r in (result.get("results") or []):
+            if not isinstance(r, dict):
+                continue
+            _title = str(r.get("title") or "").strip()
+            _snip = str(r.get("snippet") or "").strip()
+            rows.append({"kind": "search-only",
+                         "url": str(r.get("url") or "")[:500],
+                         "title": _title[:200],
+                         # the snippet is the row's ONLY content: the page
+                         # was never scraped, so the [snippet] mark is the
+                         # honesty banner's entry-level echo
+                         "snippet": True,
+                         "body": f"{_title}\n{_snip}"})
+        return "search-only", rows
+    pages = [p for p in (result.get("all_scraped_pages") or [])
+             if isinstance(p, dict)]
+    pages += [p for p in (result.get("fill_curation_surplus") or [])
+              if isinstance(p, dict)]
+    if not pages:
+        pages = [p for p in (result.get("pages_fetched") or [])
+                 if isinstance(p, dict)]
+    kind = "sections" if _mode == "sections" else "deep"
+    rows, seen_urls = [], set()
+    for p in pages:
+        _rel = p.get("relevance") if isinstance(p.get("relevance"), dict) \
+            else {}
+        _clean = p.get("clean") if isinstance(p.get("clean"), dict) else {}
+        _dec = str(_rel.get("decision") or p.get("decision") or "")
+        if _dec and _dec != "accept":
+            continue
+        url = str(p.get("url") or "")[:500]
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        title = str(p.get("title") or _clean.get("title") or "")[:200]
+        paras, _t = _split_paragraphs(
+            _clean.get("body_text") or p.get("text"), 1, 4000)
+        first = paras[0] if paras else ""
+        rows.append({"kind": kind, "url": url, "title": title,
+                     # an undecisioned page stays UNJUDGED in the thread
+                     # (review minor, 2026-12-13): it is never dressed as
+                     # 'accept' for want of a score
+                     "decision": _dec or "unjudged",
+                     "lanes": [str(x) for x in (p.get("lanes_tried") or [])][:12],
+                     "first": first,
+                     "body": f"{title}\ndecision={_dec or 'unjudged'}\n{first}"})
+    return kind, rows
+
+def _thread_entry_lines(e: dict, stamp_run: str, ts: str) -> List[str]:
+    """One entry's markdown block. Carries the entry's content and the
+    per-run stamp (run id + ts) but NOT the dedup-relevant body in the
+    stamp line: the stamp varies per call, so only the content above it
+    ever reaches the hash. Search-only rows are marked "[snippet]" on the
+    title line, and a failed one-URL scrape records its no-text outcome
+    instead of dressing the block as page evidence."""
+    head = str(e.get("title") or "").strip() or "(untitled row)"
+    if e.get("snippet"):
+        head = "[snippet] " + head
+    lines = [f"### {head}",
+             f"> run {stamp_run} | appended {ts}"]
+    if e.get("url"):
+        lines.append(f"- url: {e['url']}")
+    kind = str(e.get("kind") or "")
+    if kind == "one-URL":
+        lines += [f"- chars: {e.get('chars', 0)}",
+                  f"- transport: {e.get('transport') or 'none'}"]
+        if e.get("lanes"):
+            lines.append("- lanes_tried: " + ", ".join(e["lanes"]))
+        if e.get("error"):
+            lines += ["- outcome: the scrape returned no page text",
+                      f"- error: {str(e['error'])[:300]}"]
+    elif e.get("decision"):
+        lines.append(f"- decision: {e['decision']}")
+        if e.get("lanes"):
+            lines.append("- lanes_tried: " + ", ".join(e["lanes"]))
+    body = str(e.get("body") or "")
+    if kind == "search-only":
+        # the row's own snippet, verbatim; a row the lane returned without
+        # a snippet shows none — nothing is composed for it
+        snip = body.split("\n", 1)[1].strip() if "\n" in body else ""
+        if snip:
+            lines.append(f"- snippet: {snip}")
+    elif kind in ("deep", "sections") and str(e.get("first") or "").strip():
+        lines += ["", str(e["first"])]
+    return lines
+
+def _thread_result_compact(thread_result: Any) -> dict:
+    """The health-record slice of one thread append (review IMPORTANT,
+    2026-12-13): a background run's completion record carries exactly the
+    counts a polling caller needs — appended / deduped / rotated and where
+    the guide lives — instead of forcing a file read to learn them."""
+    _tr = thread_result if isinstance(thread_result, dict) else {}
+    return {"appended": int(_tr.get("appended") or 0),
+            "deduped": int(_tr.get("deduped") or 0),
+            "rotated": bool(_tr.get("rotated")),
+            "guide_path": str(_tr.get("guide_path") or "")}
+
+def _thread_guide_header(raw_id: str, tid: str, cap_kb: float,
+                         day_dir: str, rotated_from: str = "",
+                         prior_days: List[str] = ()) -> str:
+    """A fresh guide file's header, written once. The banner is the thread
+    honesty line: the file MAY hold search-only rows one day even before
+    any arrived, so it says so from birth. The date-scoping line is the
+    cross-midnight boundary (review 2026-12-13): threads restart per day
+    with no cross-day dedup, and a ledger from a prior day is named so
+    the thread stays discoverable in both directions."""
+    lines = [f"# Thread: {raw_id} — evolving evidence",
+             "",
+             "evidence appends below, deduped across calls; the guide "
+             f"rotates at GREYSEARCH_THREAD_CAP_KB ({cap_kb:g} KB) to "
+             f"THREAD-{tid}-guide-N.md — entries are never truncated "
+             "(the curation record keeps every entry)",
+             "",
+             f"thread is date-scoped (guides/{day_dir}/); see "
+             f"THREAD-{tid}-curation.json here for the ledger",
+             ""]
+    if prior_days:
+        lines += [f"prior day(s): " + ", ".join(f"guides/{d}/"
+                                                for d in prior_days)
+                  + " — no cross-day dedup", ""]
+    lines += [_THREAD_BANNER,
+              ""]
+    if rotated_from:
+        lines += [f"rotated in from {rotated_from} past the cap", ""]
+    return "\n".join(lines) + "\n"
+
+def thread_append(thread_id: str, result: dict, base: Path = None,
+                  run_id: str = "") -> dict:
+    """Append one call's evidence to an evolving thread (owner deep-
+    researcher integration order 2026-12-13, spec §4). Calls sharing a
+    thread id append into <base>/guides/<date>/THREAD-<id>-guide.md and
+    THREAD-<id>-curation.json; evidence is deduped by (url, content hash
+    of the entry body), so re-appending an already-seen run result yields
+    {appended: 0} and the guide file is left byte-identical while the
+    curation record still stamps the attempt. The guide rotates to
+    -guide-N.md at GREYSEARCH_THREAD_CAP_KB (default 512 KB) and the
+    curation record keeps every entry regardless, with the rotation
+    marker. Cross-call safety rides one fcntl flock on a sidecar .lock
+    (released in finally) around the whole read-modify-write.
+
+    Returns {thread, appended, deduped, rotated, guide_path,
+    curation_path}; a call with no evidence at all creates nothing."""
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise ValueError("thread must be a non-empty string id")
+    tid = _thread_key(thread_id)
+    if not tid:
+        raise ValueError(f"thread id {thread_id!r} sanitizes to an empty name")
+    tree = Path(base) if base is not None else _thread_base()
+    tdir = _thread_dir(tree)
+    cap_kb = _thread_cap_kb()
+    stamp_run = str(run_id
+                    or (result.get("run_id")
+                        if isinstance(result, dict) else "")
+                    or "direct-call")[:80]
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    lock_path = tdir / f"THREAD-{tid}.lock"
+    with open(lock_path, "a+b") as _lf:
+        fcntl.flock(_lf, fcntl.LOCK_EX)
+        try:
+            return _thread_append_locked(tid, thread_id, result, tree, tdir,
+                                         cap_kb, stamp_run, ts)
+        finally:
+            fcntl.flock(_lf, fcntl.LOCK_UN)
+
+def _thread_append_locked(tid: str, raw_id: str, result: dict, tree: Path,
+                          tdir: Path,
+                          cap_kb: float, stamp_run: str, ts: str) -> dict:
+    cur_path = tdir / f"THREAD-{tid}-curation.json"
+    cur = {}
+    if cur_path.exists():
+        try:
+            cur = json.loads(cur_path.read_text(encoding="utf-8"))
+        except Exception:
+            # a record that cannot be read must not invent dedup state:
+            # the guide file keeps its content while this call restarts the
+            # record, and the repair itself is named where the stamps live
+            cur = {"note": "curation record was unreadable; dedup state "
+                           "restarted, the guide file continues"}
+    cur.setdefault("thread_id", raw_id)
+    cur["thread_key"] = tid
+    cur.setdefault("entries", [])
+    cur.setdefault("history", [])
+    cur.setdefault("rotations", 0)
+    cur["index"] = int(cur.get("index") or 1)
+    cur["rotations"] = int(cur.get("rotations") or 0)
+    # rotation state survives a lost/unreadable record: the guide files on
+    # disk are its floor, so a restart never clobbers an older rotation
+    _pat = re.compile(rf"THREAD-{re.escape(tid)}-guide(?:-(\d+))?\.md$")
+    disk_max = 1
+    for f in tdir.glob(f"THREAD-{tid}-guide*.md"):
+        _m = _pat.fullmatch(f.name)
+        if _m:
+            disk_max = max(disk_max, int(_m.group(1) or 1))
+    if cur["index"] < disk_max:
+        cur["index"] = disk_max
+    _guide_name = _thread_guide_name(tid, cur["index"])
+    _guide_path = tdir / _guide_name
+    _first_write = not _guide_path.exists()
+    # the cross-midnight ledger pointer (review boundary, 2026-12-13):
+    # curation records for this thread in OTHER day dirs are named in any
+    # header this call writes, so a thread that restarted at midnight
+    # stays discoverable back toward its earlier days
+    try:
+        _prior_days: List[str] = sorted(
+            p.parent.name for p in
+            tree.glob(f"guides/*/THREAD-{tid}-curation.json")
+            if p.parent != tdir)
+    except Exception:
+        _prior_days = []
+
+    kind, cands = _thread_evidence(result)
+    seen = {(str(e.get("url") or ""), str(e.get("body_hash") or ""))
+            for e in cur["entries"]}
+    fresh, appended, deduped = [], 0, 0
+    for c in cands:
+        if not str(c.get("url") or "").strip() \
+                and not str(c.get("body") or "").strip():
+            continue
+        body_hash = hashlib.sha256(
+            str(c.get("body") or "").encode("utf-8")).hexdigest()
+        if (str(c.get("url") or ""), body_hash) in seen:
+            deduped += 1
+            continue
+        seen.add((str(c.get("url") or ""), body_hash))
+        fresh.append({**c, "body_hash": body_hash})
+        appended += 1
+
+    rotated = False
+    if fresh:
+        if _first_write:
+            _guide_path.write_text(_thread_guide_header(
+                raw_id, tid, cap_kb, day_dir=tdir.name,
+                prior_days=_prior_days), encoding="utf-8")
+        blocks = []
+        for e in fresh:
+            blocks.append("\n".join(_thread_entry_lines(e, stamp_run, ts)))
+        with open(_guide_path, "a", encoding="utf-8") as _gh:
+            _gh.write("\n\n" + "\n\n".join(blocks) + "\n")
+        for e in fresh:
+            # every entry lands in the file of THIS append, so the record
+            # names exactly where the text lives even past a rotation
+            e["guide_file"] = _guide_name
+            e["appended_ts"] = ts
+            e["run"] = stamp_run
+        if _guide_path.stat().st_size > int(cap_kb * 1024):
+            _next = cur["index"] + 1
+            _new_name = f"THREAD-{tid}-guide-{_next}.md"
+            with open(_guide_path, "a", encoding="utf-8") as _gh:
+                _gh.write(f"(thread guide rotated past the {cap_kb:g} KB "
+                          f"cap to {_new_name}; entries continue there, "
+                          "the curation record keeps everything)\n")
+            _new_path = tdir / _new_name
+            _new_path.write_text(_thread_guide_header(
+                raw_id, tid, cap_kb, day_dir=tdir.name,
+                rotated_from=_guide_name, prior_days=_prior_days),
+                encoding="utf-8")
+            cur["index"] = _next
+            cur["rotations"] = int(cur.get("rotations") or 0) + 1
+            rotated = True
+            _guide_name, _guide_path = _new_name, _new_path
+
+    _have_files = cur_path.exists() or any(
+        tdir.glob(f"THREAD-{tid}-guide*.md")) or bool(fresh)
+    if not _have_files:
+        # nothing to append and no thread on disk: creating an empty guide
+        # would promise evidence the run did not produce
+        return {"thread": raw_id, "appended": 0, "deduped": 0,
+                "rotated": False, "guide_path": "", "curation_path": ""}
+    cur["active_guide"] = _guide_name
+    hist = {"ts": ts, "run": stamp_run, "shape": str(kind),
+            "appended": appended, "deduped": deduped}
+    if rotated:
+        hist.update({"rotated": True, "rotated_to": _guide_name})
+    cur["history"].append(hist)
+    for e in fresh:
+        cur["entries"].append({k: e.get(k) for k in _THREAD_ENTRY_KEYS}
+                              | {"body_hash": e.get("body_hash") or "",
+                                 "guide_file": e.get("guide_file") or "",
+                                 "appended_ts": ts, "run": stamp_run})
+    cur_path.write_text(json.dumps(cur, indent=2, default=str) + "\n",
+                        encoding="utf-8")
+    return {"thread": raw_id, "appended": appended, "deduped": deduped,
+            "rotated": rotated, "guide_path": str(_guide_path),
+            "curation_path": str(cur_path)}
+
+def _apply_thread_append(result: dict, thread_id: str,
+                         run_id: str = "") -> dict:
+    """The ONE append seam every shape rides (owner deep-researcher
+    integration order 2026-12-13): _post_run_passes for deep and sections
+    (via the merged result), dispatch for the one-URL and search-only
+    lanes. A failed append warns instead of failing the run; the thread id
+    still rides the record, so health shows the continuity attempt even
+    when its write broke."""
+    try:
+        _th = thread_append(thread_id, result, _thread_base(),
+                            run_id=str(run_id or ""))
+        result["thread_result"] = _th
+        result.setdefault("thread", thread_id)
+        if _th.get("guide_path"):
+            result["thread_guide_path"] = _th["guide_path"]
+        return _th
+    except Exception as te:
+        result["thread"] = thread_id
+        result.setdefault("warnings", []).append(
+            f"thread append failed: {str(te)[:140]}")
+        return {}
 
 def _attach_guide(result: dict, query: str, write_path: Path,
                   tier: str = "", run_id: str = "") -> dict:
@@ -1320,6 +2159,59 @@ def _attach_guide(result: dict, query: str, write_path: Path,
             f"report site build failed (isolated): {str(se)[:160]}")
     return result
 
+def _url_scrape_with_ladder(url: str, rec: dict) -> dict:
+    """The one-URL scrape's ladder leg (owner deep-researcher integration,
+    2026-12-13): a wall-wounded browser record goes on through the SAME
+    per-URL transport ladder the deep loop uses (chrome-static, the
+    static-proxy arms, the direct-static rung), and whatever the final
+    record is, it names every lane that ran in lanes_tried plus the winning
+    transport. A browser-lane win is exactly the record it always was -
+    same values, only the winning transport stamped on top - and a failure
+    that is not wall-shaped (thin body, empty page, an excluded domain)
+    stands where the browser lane left it, with no arms spent. Wall-shaped
+    covers the captcha class too (final review wave 2026-12-13): a
+    solver-exhausted browser record ("captcha persisted after solver
+    wait...") hands off to the ladder like any 40x. The proxy state is
+    CALLER-OWNED per call (same posture as new_wedge_state): the run keeps
+    no bench and the absent-arm honesty line is a one-call story."""
+    if rec.get("ok"):
+        return {**rec, "transport": "browser-lane",
+                "lanes_tried": ["cdp-slot"]}
+    _err = str(rec.get("error") or "")
+    _wedge = False
+    try:
+        import browser_session as _bs_l
+        _wedge = bool(_bs_l.is_wedge_error(_err))
+    except Exception:
+        _wedge = False
+    if not (research_bridge.is_scrape_wall_failure(_err)
+            or research_bridge.is_access_wall_failure(
+                _err, rec.get("status_code"))
+            or research_bridge.is_captcha_wall_failure(_err)
+            or _wedge):
+        return {**rec, "transport": "none", "lanes_tried": ["cdp-slot"]}
+    import fetch_proxies as _fp_l
+    _providers, _honesty = _fp_l.load_providers()
+    _proxy_state = _fp_l.new_state(_providers)
+    _proxy_state["load_honesty"] = _honesty
+    rec = research_bridge.scrape_with_ladder(
+        url, lambda _u, _rec=dict(rec): _rec, proxy_state=_proxy_state)
+    if _proxy_state.get("honesty"):
+        # the per-call fetch-proxy honesty line (owner deep-researcher order
+        # 2026-12-13): an absent, benched or killed provider arm names
+        # itself on the record - never as a lane that did not run
+        rec["fetch_proxy_note"] = _proxy_state["honesty"]
+    _lanes = list(rec.get("lanes_tried") or [])
+    _winner = str(_lanes[-1] or "") if _lanes else ""
+    if rec.get("ok"):
+        rec["transport"] = ("static-proxy-" + _winner.removeprefix(
+            "static-proxy-")
+                            if _winner.startswith("static-proxy-")
+                            else "static")
+    else:
+        rec["transport"] = "none"
+    return rec
+
 def _guarded_url_scrape(url: str, slot: str = ""):
     """One-URL scrape. The old shape refused outright when the deep lock
     was held ("another run holds the browser") — the scrape NEVER re-ran,
@@ -1335,7 +2227,8 @@ def _guarded_url_scrape(url: str, slot: str = ""):
             pass
     _mark = _slot_active_mark(slot) if slot else None
     try:
-        return research_scrape(url, max_chars=0, slot=slot)
+        return _url_scrape_with_ladder(
+            url, research_scrape(url, max_chars=0, slot=slot))
     finally:
         if _mark:
             _mark()
@@ -1343,7 +2236,7 @@ def _guarded_url_scrape(url: str, slot: str = ""):
 def _inline_deep(query: str, categories, max_results: int, budget: float,
                  write_path: Path, slot_note: str, pinned=None,
                  search_proxy=None, tier: str = "", slot: str = "",
-                 focus: str = "info"):
+                 focus: str = "info", thread_id: str = ""):
     """background=false deep run, still on the dispatcher thread."""
     if slot_note:
         import re as _re_t
@@ -1357,7 +2250,8 @@ def _inline_deep(query: str, categories, max_results: int, budget: float,
     finally:
         if _mark:
             _mark()
-    return _post_run_passes(result, query, write_path, tier=tier, focus=focus)
+    return _post_run_passes(result, query, write_path, tier=tier,
+                            focus=focus, thread_id=thread_id)
 
 _TASK_RE = re.compile(r"^(?:task-)?([1-9][0-9]{0,3})$", re.IGNORECASE)
 
@@ -1680,7 +2574,7 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
                  max_results: int, budget: float, write_path: Path,
                  slot_note: str, pinned=None, search_proxy=None,
                  tier: str = "", slot: str = "",
-                 focus: str = "info") -> None:
+                 focus: str = "info", thread_id: str = "") -> None:
     started = time.time()
     _set_run(run_id, search_proxy=str(search_proxy or "off"), slot=slot,
              focus=focus)
@@ -1688,10 +2582,32 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
     # refusal. The run owns its bound lane; the mark only tells the NEXT
     # binder in this process to take another lane.
     _mark = _slot_active_mark(slot) if slot else None
+    # in-session progress (owner order 2026-12-12: the bar updates inside
+    # the session, no portal/UI/console): the run record mirrors the same
+    # _progress_write stage events per run, so greysearch_health's
+    # runs[].progress carries the live stage/pct/done/total/url. The conky
+    # file stays the single writer; this hook is view-only, never raises.
+    # The engine's _emit guards the callback (research_integration
+    # _emit: progress_cb only fires when provided, wrapped in try/except);
+    # sections workers land later on this same seam.
+    _progress_prev: Dict[str, Any] = {}
+
+    def _run_progress(stage: str, data: Optional[dict] = None) -> None:
+        try:
+            snap = _progress_snapshot(stage, data, _progress_prev)
+            _progress_prev.update(snap)
+            _set_run(run_id, progress=snap)
+        except Exception:
+            pass
     try:
         _watch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deepwatch")
+        # the progress callback rides position 7 (review-fix 2026-12-12):
+        # the watch submit used to hand tier to progress_cb and slot to
+        # tier — the engine swallowed the non-callable callback on every
+        # emit and result["tier"] carried the lane string.
         _sub = _watch.submit(_execute_deep, query, categories, max_results,
-                             budget, pinned, search_proxy, tier, slot)
+                             budget, pinned, search_proxy, _run_progress,
+                             tier, slot)
         try:
             result = _sub.result(timeout=float(budget) + 240.0)
         except _FutTimeout:
@@ -1717,7 +2633,8 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
         finally:
             _watch.shutdown(wait=False)
         result = _post_run_passes(result, query, write_path, tier=tier,
-                                  run_id=run_id, focus=focus)
+                                  run_id=run_id, focus=focus,
+                                  thread_id=thread_id)
         guide = result.get("master_guide") or {}
         fill = result.get("fill_lane") or {}
         rr = result.get("run_report") or {}
@@ -1750,6 +2667,27 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
                                "written": guide.get("written")},
                  preview=(guide.get("preview") or "")[:_GUIDE_PREVIEW],
                  site=result.get("site", {}),
+                 # the once-per-run fetch-proxy honesty line reaches the
+                 # run record at last (review Important (a),
+                 # 2026-12-13): the deep run computed it on the result and
+                 # the completion field list used to drop it, so health
+                 # never showed which arm saved (or failed) the fetches
+                 **({"fetch_proxy_note": str(result.get("fetch_proxy_note"))}
+                    if result.get("fetch_proxy_note") else {}),
+                 # the thread fields reach the run record once the append
+                 # is back (spec §4 2026-12-13): health shows which thread
+                 # the run fed, where its guide lives AND the append
+                 # counts (review IMPORTANT, 2026-12-13: a health-polling
+                 # caller reads appended/deduped/rotated off the record
+                 # instead of opening files); an append that failed still
+                 # names the thread, warning on the record
+                 **({"thread": thread_id,
+                     "thread_guide_path": str(result.get("thread_guide_path")
+                                              or "")}
+                    if thread_id else {}),
+                 **({"thread_result": _thread_result_compact(
+                        result.get("thread_result"))}
+                    if result.get("thread_result") else {}),
                  rag=(_rag if focus in ("rag", "all") else None),
                  skip_sample=[str((s.get("reason") if isinstance(s, dict) else s) or "")[:120]
                               for s in (rr.get("skipped_pages")
@@ -1762,6 +2700,350 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
         _set_run(run_id, status="failed",
                  error=f"{type(e).__name__}: {str(e)[:300]}",
                  elapsed_s=round(time.time() - started, 1))
+    finally:
+        if _mark:
+            _mark()
+
+def _sections_worker(run_id: str, secs: list, note: str, categories,
+                     max_results: int, budget: float, write_path: Path,
+                     slot_note: str, pinned=None, search_proxy=None,
+                     tier: str = "", focus: str = "info",
+                     progress_cb=None, thread_id: str = "") -> None:
+    """Run each caller-supplied section through the existing deep engine,
+    then merge once (spec 2026-12-12; owner rev 3: no model calls here
+    anywhere in the sections path). Mirrors _deep_worker's arg shape with
+    the section list + splitter note in place of the single query.
+
+    Sequential: GREYSEARCH_SECTION_CONCURRENCY default 1 (documented range
+    1-3). The slot system binds ONE process-wide lane per run (owner order
+    2026-12-03): _bind_slot writes the RESEARCH_TASK env and the browser
+    rung resolves its slot from that env on fresh threads, so sections
+    running concurrently (extra _bind_slot calls mid-run) would stack
+    browsers on one lane and race the env write. k>1 is therefore clamped
+    to 1 and recorded honestly on the run record until lanes are
+    per-thread; the env knob stays parseable so the documented range
+    survives. The lane mark the round does take is described below.
+
+    Watchdog (spec §Orchestrator 2026-12-12, same posture as
+    _deep_worker's executor watchdog): each section's _execute_deep runs
+    in a one-shot executor with future.result(timeout=budget +
+    _SECTION_WATCHDOG_GRACE_S, default 240). The engine's internal
+    deadlines cannot stop a wedged CDP thread, so on timeout the orphan
+    slot browser is reaped using the bound tid, the section is recorded
+    "failed" verbatim, and the loop CONTINUES with the remaining sections
+    — one wedge never freezes the run (no section left unrecorded). The
+    leaked worker thread outlives the run and is not joined, exactly like
+    _deep_worker's watch thread. A section that
+    raises is recorded "failed" with its verbatim error, one that returns
+    zero accepted pages "no_pages", and sections past the total-wall cap
+    (GREYSEARCH_SECTION_TOTAL_SECONDS) "not_reached" — nothing silently
+    dropped. The not_reached gate itself never moves (wall-aware budget,
+    owner order 2026-12-13, live verification run-20261213-024416):
+    before each section the remaining wall time is compared against every
+    pending section at the full caller budget, and when they cannot both
+    fit the cap the per-section budget becomes (remaining - 30s grace) /
+    pending, clamped to [GREYSEARCH_WALL_MIN_SECTION_BUDGET_S (60s), the
+    caller's budget]; the shrink is recorded once on the run record
+    (knobs_note + ladder line) and the section's watchdog window follows
+    the effective budget. Run status is "done" when any section accepted
+    a page (or the
+    misses are honest no_pages/not_reached only), and "failed" when ZERO
+    sections accepted a page and at least one actually failed, so a health
+    poller can tell total failure from completion. Returns the merged
+    post-pass result for the background=false lane to shape; None when the
+    merge/pipeline itself failed, with the run record carrying the honest
+    error.
+
+    Lane mark (review round 1, 2026-12-12 — parity with _inline_deep, the
+    background=false deep worker): dispatch's single _bind_slot leaves a
+    pid-owned claim that the next binder treats as free, so the worker
+    itself takes _slot_active_mark around the whole loop, releasing in
+    finally. The tid is parsed from the registry note (the bound lane is
+    named mid-note, so the anchored _TASK_RE never matches; _inline_deep's
+    task-(\\d+) search does) and is what _execute_deep's slot param
+    receives — wedge/thread state keys on the tid, never on a note string.
+
+    Per-run progress seam (owner order 2026-12-12, the same hook
+    _deep_worker builds): each section's engine stage events write the run
+    record's progress field with the section tagged into the stage line,
+    sections_done/sections_total count finished sections, and
+    current_section names the section in flight."""
+    import sections as _sects
+    started = time.time()
+    _section_tag = {"i": 0, "n": len(secs)}
+    _slot = ""
+    if slot_note:
+        # same parse as _inline_deep: the registry note names the bound
+        # tid mid-note, so the anchored _TASK_RE never matches
+        _m = re.search(r"task-(\d+)", str(slot_note))
+        if _m:
+            _slot = f"task-{_m.group(1)}"
+    # keep the mark shape identical to _deep_worker's (review round 1
+    # 2026-12-12): a live sections run holding a lane unmarked for the
+    # whole wall cap would let the next binder stack onto that browser
+    _mark = _slot_active_mark(_slot) if _slot else None
+
+    # same view-only pattern as _deep_worker's hook (never raises, writes
+    # only the run record). prev restarts per section so a section's
+    # done/total numbers stay its own; the stage prefix names the section
+    # so the bar shows which question is in flight.
+    def _run_progress(stage: str, data: Optional[dict] = None) -> None:
+        try:
+            snap = _progress_snapshot(stage, data, {})
+            i, n = _section_tag["i"], _section_tag["n"]
+            snap["stage"] = (f"s{i}/{n} " if n else "") + str(snap["stage"])
+            _set_run(run_id, progress=snap)
+            if callable(progress_cb):
+                progress_cb(stage, data)
+        except Exception:
+            pass
+
+    _set_run(run_id, mode="sections", splitter=note)
+    try:
+        _knob_notes = []
+        try:
+            k = max(1, min(3, int(os.environ.get(
+                "GREYSEARCH_SECTION_CONCURRENCY", "") or 1)))
+        except (TypeError, ValueError):
+            k = 1
+            _knob_notes.append("bad GREYSEARCH_SECTION_CONCURRENCY value; "
+                               "using the sequential default")
+        # SEE DOCSTRING: concurrency beyond 1 is unsound on today's slot
+        # system — clamped, never half-raced (review 2026-12-12).
+        if k > 1:
+            _knob_notes.append(
+                f"requested GREYSEARCH_SECTION_CONCURRENCY={k} clamped to "
+                "1: the slot system binds one process-wide lane per run "
+                "(RESEARCH_TASK env); concurrent sections would stack "
+                "browsers on it until lanes are per-thread")
+        try:
+            total_cap = max(60.0, float(os.environ.get(
+                "GREYSEARCH_SECTION_TOTAL_SECONDS", "") or 3600.0))
+        except (TypeError, ValueError):
+            total_cap = 3600.0
+            _knob_notes.append("bad GREYSEARCH_SECTION_TOTAL_SECONDS "
+                               "value; using the 3600s default")
+        if _knob_notes:
+            _set_run(run_id, knobs_note="; ".join(_knob_notes))
+        records = []
+        n = len(secs)
+        done = 0
+        # wall-aware shrink bookkeeping: the knobs_note/ladder line is
+        # written once, on the first section that actually had to shrink
+        _wall_note_recorded = False
+        _wall_note = ""
+        for idx, q in secs:
+            _section_tag["i"] = int(idx)
+            _remaining_wall = total_cap - (time.time() - started)
+            _pending = n - done
+            if (time.time() - started) >= total_cap:
+                records.append({"idx": idx, "q": q, "status": "not_reached",
+                                "elapsed_s": 0.0,
+                                "error": f"total wall cap "
+                                         f"{total_cap:.0f}s reached",
+                                "result": None})
+                done += 1
+                _set_run(run_id, sections_done=done, sections_total=n,
+                         progress={"stage": f"s{idx}/{n} not_reached",
+                                   "pct": int(100 * done / n), "done": done,
+                                   "total": n, "url": ""})
+                continue
+            # spent-wall guard (review round 2, 2026-12-13): below pending
+            # x floor the floor-clamped shrink would still spend floor
+            # budget for every pending section past the wall cap, so the
+            # wall is treated as spent — every unstartable section (the
+            # loop's tail; done always equals the iterations finished) is
+            # recorded not_reached here, before any shrink, and the loop
+            # stops honest instead of overrunning the cap.
+            if _remaining_wall < _pending * _SECTION_WALL_FLOOR_BUDGET_S:
+                _spent_err = (f"wall spent: remaining wall below floor "
+                              f"budget for {_pending} section(s)")
+                for _sp_idx, _sp_q in secs[done:]:
+                    records.append({"idx": _sp_idx, "q": _sp_q,
+                                    "status": "not_reached",
+                                    "elapsed_s": 0.0,
+                                    "error": _spent_err, "result": None})
+                done = n
+                _set_run(run_id, sections_done=done, sections_total=n,
+                         progress={"stage": f"s{idx}/{n} not_reached",
+                                   "pct": 100, "done": done, "total": n,
+                                   "url": ""})
+                break
+            # wall-aware per-section budget (owner order 2026-12-13, live
+            # verification run-20261213-024416): a run that knows its
+            # remaining wall time and pending section count never spends
+            # the full caller budget on the early sections only to record
+            # the rest not_reached. The not_reached gate above itself is
+            # untouched — this only re-spends wall the run clearly has:
+            # (remaining - 30s grace, so the last section keeps slack)
+            # split across the pending sections, clamped to the floor
+            # never above the caller's budget. The spent-wall guard means
+            # this only runs while remaining >= pending x floor, so the
+            # floor clamp can no longer overrun the cap. One honest
+            # knobs_note + ladder line on first actual shrink.
+            _eff_budget = float(budget)
+            if _remaining_wall < _pending * _eff_budget:
+                _eff_budget = max(_SECTION_WALL_FLOOR_BUDGET_S,
+                                  min(float(budget),
+                                      (_remaining_wall - 30.0) / _pending))
+                if not _wall_note_recorded:
+                    _wall_note_recorded = True
+                    _wall_note = (f"sections budget auto-shrunk to "
+                                  f"{_eff_budget:.0f}s/section to fit the "
+                                  f"{total_cap:.0f}s wall cap")
+                    _knob_notes.append(_wall_note)
+                    _set_run(run_id, knobs_note="; ".join(_knob_notes))
+            _set_run(run_id, current_section={"idx": int(idx),
+                                              "q": str(q)[:200]},
+                     progress={"stage": f"s{idx}/{n} starting",
+                               "pct": int(100 * done / n), "done": done,
+                               "total": n, "url": ""})
+            t0 = time.time()
+            try:
+                # per-section watchdog (spec §Orchestrator, review fix wave
+                # 2026-12-12): the engine's internal deadlines cannot stop
+                # a wedged CDP thread, so each section runs in a one-shot
+                # executor with _deep_worker's posture — over budget +
+                # grace the section is reaped, recorded failed, and the
+                # remaining sections keep going.
+                _watch = ThreadPoolExecutor(max_workers=1,
+                                            thread_name_prefix="sections-watch")
+                _sub = _watch.submit(_execute_deep, str(q), categories,
+                                     max_results, _eff_budget, pinned,
+                                     search_proxy, _run_progress, tier, _slot)
+                try:
+                    res = _sub.result(timeout=_eff_budget
+                                      + _SECTION_WATCHDOG_GRACE_S)
+                except _FutTimeout:
+                    try:
+                        if _slot:
+                            import browser_ports as _bp
+                            _rp = int(_bp.resolve(task=_slot)["port"])
+                            _reap_orphan_browser(_slot, _rp)
+                    except Exception:
+                        pass
+                    try:
+                        _watch.shutdown(wait=False)
+                    except Exception:
+                        pass
+                    records.append(
+                        {"idx": idx, "q": q, "status": "failed",
+                         "elapsed_s": time.time() - t0,
+                         "error": f"watchdog: section over "
+                                  f"budget+{int(_SECTION_WATCHDOG_GRACE_S)}s "
+                                  "(lane wedged); orphan browser reaped",
+                         "result": None})
+                    done += 1
+                    _set_run(run_id, sections_done=done, sections_total=n,
+                             progress={"stage": f"s{idx}/{n} failed",
+                                       "pct": int(100 * done / n),
+                                       "done": done, "total": n, "url": ""})
+                    continue
+                finally:
+                    _watch.shutdown(wait=False)
+                ok = len(res.get("pages_fetched", []) or []) > 0
+                records.append({"idx": idx, "q": q,
+                                "status": "ok" if ok else "no_pages",
+                                "elapsed_s": time.time() - t0,
+                                "error": "" if ok else
+                                "deep engine returned zero accepted pages",
+                                "result": res if ok else None})
+            except Exception as se:
+                records.append({"idx": idx, "q": q, "status": "failed",
+                                "elapsed_s": time.time() - t0,
+                                "error": f"{type(se).__name__}: "
+                                         f"{str(se)[:300]}",
+                                "result": None})
+            done += 1
+            _set_run(run_id, sections_done=done, sections_total=n,
+                     progress={"stage": f"s{idx}/{n} "
+                                         f"{records[-1]['status']}",
+                               "pct": int(100 * done / n), "done": done,
+                               "total": n, "url": ""})
+        merged = _sects.merge_results(records, tier=tier)
+        merged["splitter"] = note
+        merged["query"] = "; ".join(q for _i, q in secs)
+        # curation handoff (task-4 review 2026-12-12): _write_curation
+        # builds its records from all_scraped_pages + fill_curation_surplus
+        # and the merge produces only the accepted pages_fetched — so the
+        # per-section read set is plumbed here (richer than the accepted
+        # corpus, every page tagged) and falls back to the tagged accepted
+        # pages when an engine returned no scraped list, so the sections
+        # curation record never stays None.
+        _alls = []
+        for rec in records:
+            _res = rec.get("result")
+            if not isinstance(_res, dict):
+                continue
+            for _key in ("all_scraped_pages", "fill_curation_surplus"):
+                for _p in (_res.get(_key) or ()):
+                    if isinstance(_p, dict):
+                        _alls.append(_sects.tag_page(_p, rec["idx"],
+                                                     rec["q"]))
+        merged["all_scraped_pages"] = _alls or merged["pages_fetched"]
+        digest = _sects.digest_path_for(write_path)
+        dig_ok = _sects.write_sections_digest(records, note, digest)
+        if dig_ok:
+            merged["sections_digest_path"] = str(dig_ok)
+        result = _post_run_passes(merged, merged.get("query") or "sections",
+                                  write_path, tier=tier, run_id=run_id,
+                                  focus=focus, thread_id=thread_id)
+        rr = result.get("run_report") or {}
+        # run status (review round 1, 2026-12-12): completion stays "done"
+        # (honest zeros for all-no_pages/not_reached runs, single-topic
+        # parity), but zero accepted sections with at least one real
+        # failure is a FAILED run — health pollers must not have to infer
+        # total failure from per-section rows.
+        _ok_n = sum(1 for _rc in records if _rc["status"] == "ok")
+        _fail_n = sum(1 for _rc in records if _rc["status"] == "failed")
+        # the wall shrink rides the run's ladder as its own line (owner
+        # order 2026-12-13) so the run report says why the per-section
+        # budgets differed from the caller's tier caps
+        _ladder = list(result.get("search_ladder") or [])
+        if _wall_note_recorded:
+            _ladder.append(_wall_note)
+        _total_fail = _ok_n == 0 and _fail_n > 0
+        _run_status = "failed" if _total_fail else "done"
+        merged["status"] = _run_status
+        if _total_fail:
+            merged["error"] = (f"sections run: 0 of {n} section(s) "
+                               f"accepted a page ({_fail_n} failed)")
+        _set_run(run_id, status=_run_status,
+                 **({"error": merged["error"]} if _total_fail else {}),
+                 elapsed_s=round(time.time() - started, 1),
+                 pages_ok=len(result.get("pages_fetched", [])),
+                 pages_skipped=len(result.get("skipped_pages", [])),
+                 findings=len(result.get("findings", [])),
+                 sources=len(result.get("sources", [])),
+                 relevance={"accepted": rr.get("accepted_count", 0),
+                            "quarantined": rr.get("quarantined_count", 0),
+                            "rejected": rr.get("rejected_count", 0),
+                            "candidate_count": rr.get("candidate_count", 0),
+                            "judge_ran": result.get("judge_ran", False)},
+                 run_report_path=result.get("run_report_path"),
+                 guide_path=str(result.get("curation_path") or ""),
+                 master_guide={"path": str(result.get("curation_path") or ""),
+                               "chars": None,
+                               "written": False},
+                 preview="",
+                 sections=result.get("sections"),
+                 curation_path=result.get("curation_path"),
+                 sections_digest_path=result.get("sections_digest_path"),
+                 **({"thread": thread_id,
+                     "thread_guide_path": str(result.get("thread_guide_path")
+                                              or "")}
+                    if thread_id else {}),
+                 **({"thread_result": _thread_result_compact(
+                        result.get("thread_result"))}
+                    if result.get("thread_result") else {}),
+                 search_ladder=_ladder[-research_bridge.SEARCH_LADDER_MAX:],
+                 slot=slot_note)
+        return result
+    except Exception as e:
+        _set_run(run_id, status="failed",
+                 error=f"{type(e).__name__}: {str(e)[:300]}",
+                 elapsed_s=round(time.time() - started, 1))
+        return None
     finally:
         if _mark:
             _mark()
@@ -1795,6 +3077,22 @@ def dispatch(name: str, args: dict) -> dict:
     if name in ("greysearch",):
         url = str(args.get("url") or "").strip()
         query = str(args.get("query") or "").strip()
+        _secs_raw = args.get("sections")
+        if _secs_raw is not None and not isinstance(_secs_raw, list):
+            return {"ok": False,
+                    "error": "sections must be a list of short questions "
+                             "(strings); the caller does the semantic split"}
+        # THREAD (owner deep-researcher integration order 2026-12-13): the
+        # type is honest and PRE-BINDING, the same posture as the sections
+        # check — a wrong-typed call never binds a lane. A call sharing a
+        # thread id with earlier calls appends to that one evolving guide.
+        _thread_raw = args.get("thread")
+        if _thread_raw is not None and not isinstance(_thread_raw, str):
+            return {"ok": False,
+                    "error": "thread must be a string id (any short "
+                             "label); calls sharing an id append to one "
+                             "evolving guide"}
+        thread_id = str(_thread_raw or "").strip()
         keep_raw = bool(args.get("keep_raw_html", False))
         focus = str(args.get("focus") or "info").strip().lower()
         if focus not in _FOCUSES:
@@ -1820,6 +3118,34 @@ def dispatch(name: str, args: dict) -> dict:
                     "behind an active run")
             if isinstance(r, dict) and not keep_raw:
                 r.pop("html", None)
+            # SHAPE-TOLERANT GUIDES (owner deep-researcher integration
+            # order 2026-12-13): focus=guide on the one-URL lane leaves the
+            # single-source Master Guide (the same write_guide_to resolver
+            # the deep run uses; the slug names the page, not the whole
+            # URL) and every one-URL run leaves its digest beside whatever
+            # evidence the record holds. A failed write never fails the
+            # reply: the record stays exactly what the scrape returned.
+            if isinstance(r, dict):
+                if focus in ("guide", "all"):
+                    try:
+                        gpath = write_single_source_guide(
+                            r, query,
+                            _resolve_guide_path(args.get("write_guide_to"),
+                                                query or _page_slug(url)))
+                        r["single_source_guide_path"] = str(gpath)
+                    except Exception as ge:
+                        r.setdefault("warnings", []).append(
+                            f"single-source guide failed: {str(ge)[:160]}")
+                try:
+                    write_run_digest(r)
+                except Exception as de:
+                    r.setdefault("warnings", []).append(
+                        f"run digest failed: {str(de)[:140]}")
+                # the one-URL lane joins a thread the same way the deep
+                # lane does (owner deep-researcher integration order
+                # 2026-12-13): the scraped page IS the call's evidence
+                if thread_id:
+                    _apply_thread_append(r, thread_id)
             return _redacted(r)
 
         if not query:
@@ -1848,9 +3174,14 @@ def dispatch(name: str, args: dict) -> dict:
         # research-shaped question takes the deep lane. A url= argument is
         # always the single-site fetch.
         _mode_note = ""
+        # an explicit sections list IS a shape (plan task 5 2026-12-12):
+        # a caller that hands over its own split asked for the deep
+        # sections run, so a lookup-shaped question carrying sections must
+        # not fall through to the search-only lane and drop the split
+        # silently.
         _shapeless = not any(k in args for k in
                              ("scrape_all", "tier", "max_results",
-                              "max_seconds"))
+                              "max_seconds", "sections"))
         if _shapeless:
             _qtok = [t for t in re.split(r"[^a-z0-9]+", query.lower())
                      if len(t) > 2]
@@ -1881,14 +3212,164 @@ def dispatch(name: str, args: dict) -> dict:
             r = research_search(query, category=categories[0] if categories else "general",
                                 max_results=max_results, engines=_engines_clean,
                                 search_proxy=proxy_name)
-            return _redacted({"mode": "search-only (scrape_all=false)",
-                              "search_proxy": proxy_name or "off",
-                              "focus": focus,
-                              **({"auto_mode": _mode_note} if _mode_note
-                                 else {}),
-                              **r})
+            # SHAPE-TOLERANT GUIDES (owner deep-researcher integration
+            # order 2026-12-13): focus=guide on the search-only lane is the
+            # sources guide — the ranked rows exactly as the search lane
+            # returned them under the banner that says no page was fetched
+            # for them. The same write_guide_to resolver the deep run uses
+            # decides where it lands.
+            if focus in ("guide", "all"):
+                try:
+                    _sgp = write_sources_guide(
+                        r.get("results") or [], query,
+                        _resolve_guide_path(args.get("write_guide_to"),
+                                            query))
+                    r["sources_guide_path"] = str(_sgp)
+                except Exception as ge:
+                    r.setdefault("warnings", []).append(
+                        f"sources guide failed: {str(ge)[:160]}")
+            # explicit scrape_all=false wins over a supplied split (review
+            # round 1, 2026-12-12): the return says so, it never pretends
+            # the sections ran.
+            reply = {"mode": "search-only (scrape_all=false)",
+                     "search_proxy": proxy_name or "off",
+                     "focus": focus,
+                     # the caller's query rides the reply even when the
+                     # search lane's result dict omits one (the digest
+                     # seed reads the reply, and an engine-shaped result
+                     # never carries it)
+                     "query": query,
+                     **({"auto_mode": _mode_note} if _mode_note
+                        else {}),
+                     **({"sections_note":
+                         "sections: present but scrape_all=false "
+                         "runs search-only; the split was not "
+                         "executed as sections"}
+                        if _secs_raw is not None else {}),
+                     **r}
+            # ALWAYS-DIGEST (owner deep-researcher integration order
+            # 2026-12-13): the search-only lane also leaves its digest on
+            # disk, every focus.
+            try:
+                write_run_digest(reply)
+            except Exception as de:
+                reply.setdefault("warnings", []).append(
+                    f"run digest failed: {str(de)[:140]}")
+            # the search-only lane's ranked rows join the thread marked
+            # [snippet] (owner deep-researcher integration order
+            # 2026-12-13): they are search evidence, never pages
+            if thread_id:
+                _apply_thread_append(reply, thread_id)
+            return _redacted(reply)
 
         write_path = _resolve_guide_path(args.get("write_guide_to"), query)
+        # SECTION DECOMPOSITION (plan 2026-12-12, task 5): the split is
+        # decided BEFORE any lane is bound — a caller-supplied list wins
+        # (spec rev 2: the caller does the semantic split at its layer, the
+        # tool never calls a model), marker-formatted prompts fall back to
+        # the rule-only splitter, and plain prose keeps today's exact
+        # single-topic paths below. Elements are typed here, not coerced
+        # (task-4 review minor 1): an int entry is an honest error, never a
+        # silently stringified question.
+        import sections as _sects
+        _secs = _secs_raw if isinstance(_secs_raw, list) else None
+        secs, _split_note = [], ""
+        if _secs is not None:
+            if any(not isinstance(_x, str) for _x in _secs):
+                return {"ok": False,
+                        "error": "sections entries must be strings"}
+            secs, _split_note = _sects.split_sections(query, _secs)
+            if not secs:
+                return {"ok": False,
+                        "error": "sections must contain at least one "
+                                 "non-empty question"}
+        else:
+            _auto_secs, _auto_note = _sects.split_sections(query, None)
+            if _auto_secs:
+                secs, _split_note = _auto_secs, _auto_note
+
+        if secs:
+            # SECTION RUN (plan task 5 2026-12-12): even a single-element
+            # list rides this path — per-section budget/watchdog semantics
+            # are the point. The lane bind, tier caps, submit and register
+            # lines mirror the single-topic block below byte-for-byte so
+            # the two paths stay comparable; nothing there is edited.
+            try:
+                tid, slot_note = _bind_slot(str(args.get("task_id") or ""))
+            except ValueError as be:
+                return {"ok": False, "busy": True, "error": str(be),
+                        "browser_slots": _slot_map()}
+            budget = float(args.get("max_seconds", 300.0))
+            _TIER = str(args.get("tier") or "").strip().lower()
+            if _TIER in _TIER_CAPS:
+                _tp, _tb = _TIER_CAPS[_TIER]
+                if "max_results" not in args:
+                    max_results = _tp
+                if "max_seconds" not in args:
+                    budget = _tb
+            background = bool(args.get("background", True))
+            _sections_submit = (
+                lambda rid: _BROWSER_EXEC.submit(
+                    _sections_worker, rid, secs, _split_note, categories,
+                    max_results, budget, write_path, slot_note, pinned,
+                    proxy_name, _TIER, focus=focus, thread_id=thread_id))
+            _secs_run_id = f"run-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+            _set_run(_secs_run_id, query=query, status="running",
+                     started_ts=time.time(),
+                     started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     guide_path=str(write_path), slot=slot_note,
+                     search_proxy=proxy_name or "", focus=focus)
+            if not background:
+                # plan correction (2026-12-12): blocking sections calls
+                # submit the same worker and wait; there is NO _inline_deep
+                # fallback for multi-section calls (per-section budgets are
+                # the point) and the window must cover every section's
+                # budget, not one budget total.
+                _fut = _sections_submit(_secs_run_id)
+                try:
+                    _res = _fut.result(timeout=budget * len(secs) + 300.0)
+                except _FutTimeout:
+                    return _busy_response(
+                        "sections run keeps going on its lane")
+                if _res is None:
+                    # merge/pipeline failed: the run record holds the
+                    # verbatim error; shape an honest reply from it instead
+                    # of pretending a payload exists.
+                    _rec = dict(_RUNS.get(_secs_run_id) or {})
+                    return _redacted({"ok": False, "mode": "sections",
+                                      "run_id": _secs_run_id,
+                                      "status": _rec.get("status"),
+                                      "error": _rec.get("error")
+                                                or "sections run failed; "
+                                                   "see greysearch_health"})
+                if slot_note:
+                    _res.setdefault("warnings", []).append(slot_note)
+                _shaped = _shape_response(_res, keep_raw)
+                # the run record exists in _RUNS; the reply names it so a
+                # non-background caller can still find the digest in health
+                _shaped["run_id"] = _secs_run_id
+                return _redacted(_shaped)
+            # focus rides as a KEYWORD (review-fix 2026-12-12, same as the
+            # deep submit below): a positional focus would fall into the
+            # worker's trailing args.
+            _sections_submit(_secs_run_id)
+            resp = {"ok": True, "run_id": _secs_run_id, "status": "running",
+                    "mode": "sections", "splitter": _split_note,
+                    "focus": focus,
+                    "started_at": _RUNS[_secs_run_id]["started_at"],
+                    "guide_path": str(write_path),
+                    "search_proxy": proxy_name or "off",
+                    **({"auto_mode": _mode_note} if _mode_note else {}),
+                    **({"thread": thread_id} if thread_id else {}),
+                    "how_to_check": (
+                        "call greysearch_health: sections[] "
+                        "carries per-section coverage; read "
+                        "SECTIONS-DIGEST-*.md beside the guide "
+                        "path when done.")}
+            if slot_note:
+                resp["slot"] = slot_note
+            return _redacted(resp)
+
         # NO BUSY REFUSAL (owner order 2026-12-03): a deep run binds a lane
         # the way every other caller does — the pool's free lane, or a
         # brand-new spawned lane when the pool is taken. Two runs never
@@ -1913,7 +3394,7 @@ def dispatch(name: str, args: dict) -> dict:
             fut = _BROWSER_EXEC.submit(_inline_deep, query, categories,
                                        max_results, budget, write_path,
                                        slot_note, pinned, proxy_name, _TIER,
-                                       tid, focus)
+                                       tid, focus, thread_id=thread_id)
             try:
                 result = fut.result(timeout=float(budget) + 90)
             except _FutTimeout:
@@ -1930,15 +3411,22 @@ def dispatch(name: str, args: dict) -> dict:
                  started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                  guide_path=str(write_path), slot=slot_note,
                  search_proxy=proxy_name or "", focus=focus)
+        # focus rides as a KEYWORD (review-fix 2026-12-12): since the
+        # focus commit it landed one positional early on `slot`, so
+        # mid-run records showed slot="info"/"all" and the lane mark fired
+        # on a phantom name; pre-focus the call ended at `tier` with
+        # slot left to its default.
         _BROWSER_EXEC.submit(_deep_worker, run_id, query, categories,
                              max_results, budget, write_path, slot_note,
-                             pinned, proxy_name, _TIER, focus)
+                             pinned, proxy_name, _TIER, focus=focus,
+                             thread_id=thread_id)
         resp = {"ok": True, "run_id": run_id, "status": "running",
                 "focus": focus,
                 "started_at": _RUNS[run_id]["started_at"],
                 "guide_path": str(write_path),
                 "search_proxy": proxy_name or "off",
                 **({"auto_mode": _mode_note} if _mode_note else {}),
+                **({"thread": thread_id} if thread_id else {}),
                 "how_to_check": (
                     "call greysearch_health: runs[] carries the digest; when "
                     "status=done, read guide_path. Parallel calls are fine — "
